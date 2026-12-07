@@ -1,0 +1,4 @@
+# Low-risk incremental hardening ported from wkai343/liuqin-linux-kit @ 4142bd582904.
+0001-adreno-hfi-rmb-and-preboot-clear.patch
+0002-bluetooth-liuqin-finish-request-before-suspend.patch
+0003-bluetooth-liuqin-reset-ibs-on-power-off.patch

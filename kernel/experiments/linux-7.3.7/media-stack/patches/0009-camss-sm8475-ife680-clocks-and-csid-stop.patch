@@ -1,0 +1,114 @@
+From: liuqin Fedora adaptation <liuqin@localhost>
+Subject: [PATCH] media: qcom: camss: align SM8475 VFE clocks, CSID stop, and liuqin DTS for IFE680 PIX
+
+Fix three gaps preventing IFE680 NV12 capture on liuqin:
+1. SM8475_VFE listed camnoc_rt_axi with a 400 MHz clock_rate and capped vfe0
+   at 480 MHz, causing vfe_set_clock_rates() to reject front IMX596 (~505 MHz)
+   with -EINVAL ("Pixel clock is too high for VFE"), and omitted gcc_axi_hf
+   (GCC_CAMERA_HF_AXI_CLK) while listing CAM_CC_CAMNOC_AXI_CLK twice. Align
+   SM8475_VFE and icc_res_sm8475 with camcc-sm8450 ftbl_cam_cc_ife_0_clk_src
+   (432/594/675/727 MHz) and liuqin-linux-kit vfe_res_8450.
+2. In camss-csid.c, configure_stream() must run on SM8475 start/stop even when
+   links were not torn down between sessions (matching liuqin-linux-kit 0001).
+3. In sm8475-xiaomi-liuqin.dts, wire GCC_CAMERA_HF_AXI_CLK ("gcc_axi_hf") on
+   camss, set camss port@3 clock-lanes = <7> and link-frequencies = 700 MHz,
+   add TITAN_TOP_GDSC to rear s5kjn1, and assign CCI0/CAMNOC clock rates.
+---
+ arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dts | 13 ++++++++++---
+ drivers/media/platform/qcom/camss/camss-csid.c    |  4 +++-
+ drivers/media/platform/qcom/camss/camss.c         | 10 +++++-----
+ 3 files changed, 18 insertions(+), 9 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dts b/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dts
+--- a/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dts
++++ b/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dts
+@@ -1918,7 +1918,7 @@
+ 			    "vfe_lite0", "vfe_lite1";
+ 
+ 		clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
+-			 <&camcc CAM_CC_CAMNOC_AXI_CLK>,
++			 <&gcc GCC_CAMERA_HF_AXI_CLK>,
+ 			 <&camcc CAM_CC_CPAS_AHB_CLK>,
+ 			 <&camcc CAM_CC_CPAS_FAST_AHB_CLK>,
+ 			 <&camcc CAM_CC_CPAS_IFE_0_CLK>,
+@@ -1940,7 +1940,7 @@
+ 			 <&camcc CAM_CC_IFE_LITE_AHB_CLK>, <&camcc CAM_CC_IFE_LITE_CLK>,
+ 			 <&camcc CAM_CC_IFE_LITE_CSID_CLK>,
+ 			 <&camcc CAM_CC_IFE_LITE_CPHY_RX_CLK>;
+-		clock-names = "camnoc_rt_axi", "camnoc_nrt_axi", "cpas_ahb",
++		clock-names = "camnoc_rt_axi", "gcc_axi_hf", "cpas_ahb",
+ 			      "cpas_fast_ahb", "cpas_vfe0", "cpas_vfe1", "cpas_vfe2",
+ 			      "cpas_ife_lite", "csid", "csiphy_rx",
+ 			      "csiphy0", "csiphy0_timer", "csiphy1", "csiphy1_timer",
+@@ -2183,6 +2183,9 @@
+ 
+ /* First milestone: main rear S5KJN1 on CCI0 / CSIPHY3. */
+ &cci0 {
++	assigned-clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
++			  <&camcc CAM_CC_CCI_0_CLK>;
++	assigned-clock-rates = <300000000>, <37500000>;
+ 	status = "okay";
+ };
+ 
+@@ -2240,6 +2243,7 @@
+ 		orientation = <1>; /* rear */
+ 		rotation = <180>;
+ 		reg = <0x10>;
++		power-domains = <&camcc TITAN_TOP_GDSC>;
+ 		clocks = <&camcc CAM_CC_MCLK2_CLK>;
+ 		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
+ 		/*
+@@ -2286,7 +2290,8 @@
+ 		port@3 {
+ 			reg = <3>;
+ 			camss_in3: endpoint {
+-				clock-lanes = <4>;
++				link-frequencies = /bits/ 64 <700000000>;
++				clock-lanes = <7>;
+ 				data-lanes = <0 1 2 3>;
+ 				remote-endpoint = <&camera_out>;
+ 			};
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.c b/drivers/media/platform/qcom/camss/camss-csid.c
+--- a/drivers/media/platform/qcom/camss/camss-csid.c
++++ b/drivers/media/platform/qcom/camss/camss-csid.c
+@@ -777,7 +777,9 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
+ 			return -ENOLINK;
+ 	}
+ 
+-	if (csid->phy.need_vc_update) {
++	/* SM8475 keeps CSID powered across sessions; always configure on start/stop. */
++	if (csid->camss->res->version == CAMSS_SM8475 ||
++	    csid->phy.need_vc_update) {
+ 		csid->res->hw_ops->configure_stream(csid, enable);
+ 		csid->phy.need_vc_update = false;
+ 	}
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -5744,13 +5744,13 @@ static const struct camss_subdev_resources csid_res_sm8475[] = {
+ };
+ 
+ #define SM8475_VFE(_n, _lite) { \
+-	.clock = { "camnoc_rt_axi", "camnoc_nrt_axi", "cpas_ahb", \
++	.clock = { "gcc_axi_hf", "camnoc_rt_axi", "cpas_ahb", \
+ 			   "cpas_fast_ahb", _lite ? "cpas_ife_lite" : "cpas_vfe" #_n, \
+ 			   _lite ? "vfe_lite_ahb" : "vfe" #_n "_fast_ahb", \
+ 			   _lite ? "vfe_lite" : "vfe" #_n }, \
+-	.clock_rate = { { 400000000 }, { 0 }, { 0 }, { 0 }, { 0 }, \
+-			{ 266666667, 400000000, 480000000 }, \
+-			{ 266666667, 400000000, 480000000 } }, \
++	.clock_rate = { { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, \
++			{ 0 }, \
++			{ 432000000, 594000000, 675000000, 727000000 } }, \
+ 	.reg = { _lite ? "vfe_lite" #_n : "vfe" #_n }, \
+ 	.interrupt = { _lite ? "vfe_lite" #_n : "vfe" #_n }, \
+ 	.vfe = { .line_num = 4, .is_lite = _lite, \
+@@ -5764,7 +5764,7 @@ static const struct camss_subdev_resources vfe_res_sm8475[] = {
+ };
+ 
+ static const struct resources_icc icc_res_sm8475[] = {
+-	{ .name = "cam_ahb", .icc_bw_tbl = { .avg = 150000, .peak = 300000 } },
++	{ .name = "cam_ahb", .icc_bw_tbl = { .avg = 2097152, .peak = 2097152 } },
+ 	{ .name = "cam_hf_mnoc", .icc_bw_tbl = { .avg = 2097152, .peak = 2097152 } },
+ };
+ 

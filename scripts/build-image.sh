@@ -961,11 +961,29 @@ apply_rootfs_overlays() {
 					die "unrecognized Snapshot launcher: $launcher"
 				sudo install -D -m 0644 "$work/snapshot-launcher" "$rootfs_stage/usr/local/share/$launcher"
 			done
-			printf '[org.gnome.Snapshot]\nenable-hardware-encoding=false\n' |
-				sudo tee "$rootfs_stage/usr/share/glib-2.0/schemas/99_liuqin_snapshot.gschema.override" >/dev/null
+			# Remove obsolete software-encoding override if carried over from an older rootfs;
+			# 7.3.7-liuqin-upstream2 enables Iris2 secure hardware encoding (4K 60fps H.264/H.265).
+			sudo rm -f "$rootfs_stage/usr/share/glib-2.0/schemas/99_liuqin_snapshot.gschema.override"
 			sudo chroot "$rootfs_stage" /usr/bin/glib-compile-schemas --strict /usr/share/glib-2.0/schemas ||
-				die "cannot compile the Snapshot software encoding default"
-			printf '%s\t%s\n' "snapshot" "local launchers and software encoding default" >>"$work/overlays-applied.txt"
+				die "cannot compile GNOME schemas after Snapshot launcher setup"
+			printf '%s\t%s\n' "snapshot" "local launchers (Iris2 hardware encoding enabled)" >>"$work/overlays-applied.txt"
+		fi
+		if [ -x "$rootfs_stage/usr/bin/showtime" ]; then
+			video_wrapper=/usr/libexec/liuqin/liuqin-video
+			sudo install -D -m 0755 "$project_root/packaging/device/helpers/liuqin-video" \
+				"$rootfs_stage$video_wrapper"
+			sudo install -d -m 0755 "$rootfs_stage/usr/local/bin"
+			sudo ln -sfn "$video_wrapper" "$rootfs_stage/usr/local/bin/showtime"
+			for launcher in applications/org.gnome.Showtime.desktop dbus-1/services/org.gnome.Showtime.service; do
+				if [ -f "$rootfs_stage/usr/share/$launcher" ]; then
+					sudo sed -E "s|^Exec=(/usr/bin/)?showtime([[:space:]].*)?$|Exec=$video_wrapper\\2|" \
+						"$rootfs_stage/usr/share/$launcher" >"$work/showtime-launcher"
+					grep -q "^Exec=$video_wrapper" "$work/showtime-launcher" ||
+						die "unrecognized Showtime launcher: $launcher"
+					sudo install -D -m 0644 "$work/showtime-launcher" "$rootfs_stage/usr/local/share/$launcher"
+				fi
+			done
+			printf '%s\t%s\n' "showtime" "local DMA-BUF wrapper (liuqin-video)" >>"$work/overlays-applied.txt"
 		fi
 		gnome_ext="$rootfs_stage/usr/share/gnome-shell/extensions/liuqin-tablet-keyboard@liuqin"
 		sudo install -d -m 0755 "$gnome_ext"

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Switch OS (Recovery)
+Name[zh_CN]=切换系统（进入引导菜单）
+Comment=Reboot into liuqin native touch Recovery to switch between Fedora and HyperOS
+Comment[zh_CN]=重启进入平板原生触控 Recovery 切换 Fedora 与 HyperOS
+Exec=pkexec /usr/local/sbin/liuqin-reboot-recovery
+Icon=system-reboot
+Terminal=false
+Categories=System;Settings;

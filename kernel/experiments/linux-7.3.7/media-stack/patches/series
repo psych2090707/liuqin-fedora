@@ -1,0 +1,16 @@
+# Full Route 2 media stack + kit hardening on top of Linux 7.3.7.
+# Keeps 12-01 kit-fixes (GMU HFI, BT suspend/IBS) plus Iris2 secure encoder,
+# front IMX596 + rear S5KJN1 IFE680 HW ISP + GT9764 AF + PM8350C flash + CCI0,
+# LPASS macro vote order (kit 0109), and bounded GMU dump retry (kit 0081).
+../../kit-fixes/patches/0001-adreno-hfi-rmb-and-preboot-clear.patch
+../../kit-fixes/patches/0002-bluetooth-liuqin-finish-request-before-suspend.patch
+../../kit-fixes/patches/0003-bluetooth-liuqin-reset-ibs-on-power-off.patch
+0004-liuqin-board-quirks-header.patch
+0005-media-iris-sm8450-secure-encoder-and-h264-level.patch
+0006-camera-front-imx596-gt9764-ife680-flash-cci0.patch
+0007-asoc-lpass-macro-vote-order.patch
+0008-drm-msm-bound-fault-dump-retry-and-force-off.patch
+0009-camss-sm8475-ife680-clocks-and-csid-stop.patch
+0010-camcc-sm8475-gdsc-and-hw-clk-ctrl.patch
+0011-clk-qcom-gcc-sm8450-drop-camera-axi-bringup-force-on.patch
+0012-media-iris-sm8450-drc-last-flag.patch

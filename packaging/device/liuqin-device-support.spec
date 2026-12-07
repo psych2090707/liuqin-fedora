@@ -23,7 +23,7 @@
 
 Name:           liuqin-device-support
 Version:        0.6.0
-Release:        6%{?dist}
+Release:        7%{?dist}
 Summary:        Xiaomi Pad 6 Pro (liuqin) system services and helpers
 License:        MIT AND GPL-2.0-only
 URL:            https://github.com/yzddmr6/xiaomipad-6pro-mainline
@@ -44,6 +44,10 @@ Source13:       liuqin-gpu-hang-watch.py
 Source14:       liuqin-gpu-hang-watch.service
 Source15:       liuqin-iris-order.conf
 Source16:       55-liuqin-radio-off
+Source17:       liuqin-video
+Source18:       liuqin-reboot-recovery
+Source19:       liuqin-boot-store
+Source20:       liuqin-switch-os.desktop
 # BuildArch is deliberately omitted: rpmbuild --target aarch64 sets the
 # package arch and an explicit BuildArch is rejected by a foreign build host.
 AutoReqProv:    no
@@ -119,6 +123,12 @@ install -D -m0644 %{SOURCE13} %{buildroot}%{_libexecdir}/liuqin/gpu-hang-watch.p
 install -D -m0644 %{SOURCE14} %{buildroot}%{_unitdir}/liuqin-gpu-hang-watch.service
 install -D -m0644 %{SOURCE15} %{buildroot}%{_prefix}/lib/modprobe.d/90-liuqin-iris-order.conf
 install -D -m0755 %{SOURCE16} %{buildroot}%{_prefix}/lib/systemd/system-sleep/55-liuqin-radio-off
+install -D -m0755 %{SOURCE17} %{buildroot}%{_libexecdir}/liuqin/liuqin-video
+install -D -m0755 %{SOURCE18} %{buildroot}%{_sbindir}/liuqin-reboot-recovery
+install -D -m0755 %{SOURCE19} %{buildroot}%{_sbindir}/liuqin-boot-store
+install -D -m0644 %{SOURCE20} %{buildroot}%{_datadir}/applications/liuqin-switch-os.desktop
+sed -i 's|/usr/local/sbin/liuqin-reboot-recovery|/usr/sbin/liuqin-reboot-recovery|g' \
+	%{buildroot}%{_datadir}/applications/liuqin-switch-os.desktop
 
 %files
 %license %{_datadir}/licenses/%{name}/LICENSE
@@ -145,10 +155,14 @@ install -D -m0755 %{SOURCE16} %{buildroot}%{_prefix}/lib/systemd/system-sleep/55
 %{_prefix}/lib/systemd/system-sleep/55-liuqin-radio-off
 %{_datadir}/polkit-1/actions/io.github.liuqin.switch.policy
 %{_datadir}/applications/liuqin-reboot-to-android.desktop
+%{_datadir}/applications/liuqin-switch-os.desktop
 %config(noreplace) %{_sysconfdir}/chrony.d/00-liuqin-no-rtc.conf
+%{_sbindir}/liuqin-reboot-recovery
+%{_sbindir}/liuqin-boot-store
 %{_libexecdir}/liuqin/liuqin-power-keyd
 %{_libexecdir}/liuqin/liuqin-power-key-action
 %{_libexecdir}/liuqin/liuqin-reboot
+%{_libexecdir}/liuqin/liuqin-video
 %{_libexecdir}/liuqin/liuqin-mipps-auth
 %{_libexecdir}/liuqin/liuqin-backlight-default
 %{_libexecdir}/liuqin/liuqin-wlan-mac

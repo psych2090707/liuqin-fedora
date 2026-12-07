@@ -1,0 +1,11 @@
+{
+  "target_version": "7.3.7",
+  "target_url": "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.7.tar.xz",
+  "target_sha256": "c4cbb90c12f90d59e49320b9ab0b5e7b7de0c15dd56ede5bc0c81ba16b30e59d",
+  "stable_commit": "c75c928bb4af01748aa107d9fb254e7ac79c49a9",
+  "signature_url": "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.7.tar.sign",
+  "signature_fingerprint": "647F28654894E3BD457199BE38DBBDC86092693E",
+  "local_baseline_revision": "b3fa9d2",
+  "local_baseline_gnu_build_id": "cafe98f318aeb7d492694a65be8bf08a1d4da97d",
+  "default_build_changed": false
+}

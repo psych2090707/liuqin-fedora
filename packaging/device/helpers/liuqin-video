@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+#
+# Launch GNOME Showtime with DMA-BUF import enabled.
+#
+# This system sets GDK_DISABLE=dmabuf and GDK_GL_DISABLE=buffer-storage
+# globally to work around GTK/WebKit rendering artifacts on Adreno 730.
+# For Showtime, disabling DMA-BUF forces v4l2h264dec output through
+# glsinkbin GLMemory RGBA conversion, causing severe horizontal tearing
+# during 60 fps hardware video playback.  Clear both variables for
+# Showtime only so gtk4paintablesink uses zero-copy DMA_DRM NV12 import.
+exec env GDK_DISABLE= GDK_GL_DISABLE= /usr/bin/showtime "$@"

@@ -39,6 +39,8 @@ def main():
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--kernel-out', type=Path, default=PROJECT / 'out/kernel-7.3.1/pen-ui5')
     parser.add_argument('--mobile-sources', type=Path, default=PROJECT / 'out/f45/rpms-mobile/work/SOURCES')
+    parser.add_argument('--libcamera-sources', type=Path)
+    parser.add_argument('--libadwaita-sources', type=Path)
     args = parser.parse_args()
     if args.out.exists():
         parser.error('output exists; choose a new directory')
@@ -53,6 +55,8 @@ def main():
         ('out/github-publication/sources/rust-vendor', 'rust-vendor'),
         ('rust', 'rust-project'),
         ('kernel/experiments/linux-7.3.1', 'kernel-adaptation'),
+        ('kernel/experiments/linux-7.3.7', 'kernel-7.3.7-adaptation'),
+        ('tools/dual-boot-recovery', 'dual-boot-recovery'),
     ]
     for original, name in copies:
         source = PROJECT / original
@@ -67,8 +71,16 @@ def main():
     # sensor sources, which do not rebuild the fingerprint packages.
     shutil.copytree(args.mobile_sources, args.out / 'mobile-sources',
                     symlinks=True, ignore=ignore, dirs_exist_ok=True)
+    if args.libcamera_sources:
+        shutil.copytree(args.libcamera_sources, args.out / 'libcamera-sources',
+                        symlinks=True, ignore=ignore)
+    if args.libadwaita_sources:
+        shutil.copytree(args.libadwaita_sources, args.out / 'libadwaita-sources',
+                        symlinks=True, ignore=ignore)
     topology = PROJECT / 'out/audio-topology/build-info.json'
     topology_candidates = sorted(Path('/var/tmp/liuqin-pack-cache').glob('audioreach-topology-*.tar'))
+    if not topology_candidates:
+        topology_candidates = sorted((PROJECT / 'out/releases/sources/local').glob('audioreach-topology-*.tar'))
     if len(topology_candidates) != 1:
         raise ValueError('expected the single retained AudioReach topology source archive')
     topology_tar = topology_candidates[0]
@@ -90,10 +102,11 @@ def main():
     rust_licenses = Path('/opt/rust-1.99.1/share/doc/rust')
     shutil.copytree(rust_licenses / 'licenses', args.out / 'rust-toolchain-licenses')
     shutil.copy2(rust_licenses / 'COPYRIGHT-library.html', args.out / 'Rust-COPYRIGHT-library.html')
+    kver_short = kernel['kernel_release'].split('-', 1)[0]
     origins = {
         'upstream_device_commit': subprocess.check_output([
             'git', '-C', str(PROJECT / 'upstream/xiaomipad-6pro-mainline'), 'rev-parse', 'HEAD'], text=True).strip(),
-        'kernel_base': 'linux-7.3.1.tar.xz (separate release attachment)',
+        'kernel_base': f'linux-{kver_short}.tar.xz (separate release attachment)',
         'kernel_build_id': kernel['gnu_build_id'],
         'mobile_sources': 'original source archives and the exact staged patches used by the local RPM build',
         'vendor_firmware_included': False,

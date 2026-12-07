@@ -1,0 +1,104 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: MIT
+# PID 1 init for liuqin Route 3 Native Touch Recovery (LVGL 9.6.0)
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+/bin/busybox mkdir -p /proc /sys /dev /run /tmp /mnt
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+/bin/busybox mount -t tmpfs tmpfs /run
+/bin/busybox mount -t tmpfs tmpfs /tmp
+
+# Redirect logs to /run/liuqin-recovery.log
+exec >/run/liuqin-recovery.log 2>&1
+echo "[init] liuqin Route 3 Native Recovery starting..."
+/bin/busybox uname -a
+
+# Reduce kernel console noise over framebuffer
+echo "3 4 1 7" > /proc/sys/kernel/printk 2>/dev/null || true
+
+# Wait up to 8s for UFS block devices and simplefb
+i=0
+while [ $i -lt 80 ]; do
+    if [ -e /dev/fb0 ] && [ -e /sys/class/block/sda ] && [ -e /sys/class/block/sde ]; then
+        break
+    fi
+    /bin/busybox usleep 100000
+    i=$((i + 1))
+done
+echo "[init] Hardware wait finished at step=$i fb0=$( [ -e /dev/fb0 ] && echo yes || echo no )"
+
+# Ensure backlight is awake at ~65% brightness
+if [ -d /sys/class/backlight/ktz8866-backlight ]; then
+    echo 0 > /sys/class/backlight/ktz8866-backlight/bl_power 2>/dev/null || true
+    MAX_BL=$(/bin/busybox cat /sys/class/backlight/ktz8866-backlight/max_brightness 2>/dev/null || echo 4095)
+    echo $((MAX_BL * 65 / 100)) > /sys/class/backlight/ktz8866-backlight/brightness 2>/dev/null || true
+fi
+
+# Start the Recovery daemon early (seals all sd* block devices RO and captures misc BCB)
+/usr/sbin/liuqin-recovery-daemon &
+DAEMON_PID=$!
+
+# Activate NVT touchscreen follower against bootloader-preserved simplefb
+if [ -f /usr/lib/liuqin/liuqin_bootloader_panel.ko ]; then
+    echo "[init] Loading liuqin_bootloader_panel.ko (bootloader_handoff=1)..."
+    if /bin/busybox insmod /usr/lib/liuqin/liuqin_bootloader_panel.ko bootloader_handoff=1; then
+        # Wait up to 8s for NVT follower firmware download & ReK calibration.
+        # Retry SPI drivers_probe every 500ms for any unbound SPI device so we never
+        # lose a race with initial boot-time -EPROBE_DEFER and fall into the 10s timeout.
+        TOUCH_OK=0
+        t=0
+        while [ $t -lt 80 ]; do
+            if [ $((t % 5)) -eq 0 ]; then
+                for dev in /sys/bus/spi/devices/*; do
+                    [ -e "$dev" ] || continue
+                    [ -e "$dev/driver" ] && continue
+                    echo "${dev##*/}" > /sys/bus/spi/drivers_probe 2>/dev/null || true
+                done
+            fi
+            if /bin/busybox dmesg | /bin/busybox grep -q "follower resume #1 complete"; then
+                TOUCH_OK=1
+                break
+            fi
+            if /bin/busybox dmesg | /bin/busybox grep -q "resume failed closed"; then
+                echo "[init] WARNING: NVT touch resume failed closed; physical keys remain active"
+                /bin/busybox dmesg | /bin/busybox grep "NVT-ts" | /bin/busybox tail -n 10 || true
+                break
+            fi
+            /bin/busybox usleep 100000
+            t=$((t + 1))
+        done
+        if [ "$TOUCH_OK" = "1" ]; then
+            BOOT_ID=$(/bin/busybox cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+            if [ -n "$BOOT_ID" ]; then
+                /bin/busybox printf '{"status":"ready","boot_id":"%s"}\n' "$BOOT_ID" > /run/liuqin-native-touch.json
+                echo "[init] NVT touchscreen ready at step=$t"
+            fi
+        else
+            echo "[init] WARNING: NVT touchscreen did not become ready within 8s (step=$t); physical keys remain active"
+            /bin/busybox dmesg | /bin/busybox grep "NVT-ts" | /bin/busybox tail -n 10 || true
+        fi
+    else
+        echo "[init] WARNING: liuqin_bootloader_panel.ko load failed; physical keys remain active"
+    fi
+fi
+
+# Wait up to 3s for daemon Unix socket
+i=0
+while [ $i -lt 30 ]; do
+    [ -S /run/liuqin-recovery-ui.sock ] && break
+    /bin/busybox usleep 100000
+    i=$((i + 1))
+done
+
+echo "[init] Launching liuqin-recovery-ui..."
+/usr/bin/liuqin-recovery-ui
+UI_RC=$?
+echo "[init] liuqin-recovery-ui exited with status $UI_RC"
+
+# Fallback loop (never exit PID 1 to avoid kernel panic)
+echo "[init] Entering fallback wait; press and hold Power to reboot."
+while true; do
+    /bin/busybox sleep 3600
+done

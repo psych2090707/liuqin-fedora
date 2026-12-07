@@ -509,6 +509,14 @@ def command_prepare(args):
         arguments += ['--out', str(Path(args.out).expanduser())]
         if args.password_file:
             arguments += ['--password-file', str(Path(args.password_file).expanduser())]
+        if getattr(args, 'stock_rom', None):
+            arguments += ['--stock-rom', str(Path(args.stock_rom).expanduser())]
+        if getattr(args, 'recovery_dtbo', None):
+            arguments += ['--recovery-dtbo', str(Path(args.recovery_dtbo).expanduser())]
+        if getattr(args, 'android_boot', None):
+            arguments += ['--android-boot', str(Path(args.android_boot).expanduser())]
+        if getattr(args, 'avb_key', None):
+            arguments += ['--avb-key', str(Path(args.avb_key).expanduser())]
     result = subprocess.run(arguments)
     if result.returncode != 0:
         return result.returncode
@@ -582,6 +590,14 @@ def main(argv=None):
     prepare.add_argument('--firmware', type=Path, required=True)
     prepare.add_argument('--out', type=Path)
     prepare.add_argument('--password-file', type=Path)
+    prepare.add_argument('--stock-rom', type=Path,
+                         help='local HyperOS Fastboot ROM (.tgz or dir) to also enable --layout dual-boot')
+    prepare.add_argument('--recovery-dtbo', type=Path,
+                         help='explicit stock dtbo.img (pair with --android-boot for --layout dual-boot)')
+    prepare.add_argument('--android-boot', type=Path,
+                         help='explicit stock Android boot.img (pair with --recovery-dtbo for --layout dual-boot)')
+    prepare.add_argument('--avb-key', type=Path,
+                         help='optional local RSA2048 PEM key for AVB signing of recovery-fixed.img')
     prepare.add_argument('--check', action='store_true')
     prepare.set_defaults(function=command_prepare)
 

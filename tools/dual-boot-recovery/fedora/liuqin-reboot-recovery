@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Write a clean, argument-free boot-recovery BCB to misc and reboot into Recovery.
+
+Only modifies bytes 0..31 of sector 0 (4096 B) in the misc partition when those
+bytes are currently empty or already 'boot-recovery', preserving all other BCB
+fields and Virtual A/B metadata. Verifies full sector readback before rebooting.
+"""
+import argparse
+import array
+import fcntl
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+BCB_CMD_BYTES = 32
+SECTOR_BYTES = 4096
+CMD = b"boot-recovery\x00"
+BLKROSET = 0x125D
+BLKROGET = 0x125E
+
+
+def find_misc_device() -> Path:
+    by_name = Path("/dev/disk/by-partlabel/misc")
+    if by_name.exists():
+        return by_name.resolve()
+    for uevent in sorted(Path("/sys/class/block").glob("sd*/uevent")):
+        for line in uevent.read_text().splitlines():
+            if line == "PARTNAME=misc":
+                return Path("/dev") / uevent.parent.name
+    raise RuntimeError("misc partition not found")
+
+
+def write_boot_recovery_bcb(dev_path: Path, dry_run: bool = False) -> None:
+    if os.geteuid() != 0 and not dry_run:
+        raise PermissionError("Root privileges required to write misc BCB")
+    with open(dev_path, "rb") as f:
+        before = f.read(SECTOR_BYTES)
+    if len(before) != SECTOR_BYTES:
+        raise RuntimeError(f"Short read from {dev_path}: {len(before)} bytes")
+
+    cur_cmd = before[:BCB_CMD_BYTES].split(b"\x00", 1)[0]
+    if cur_cmd not in (b"", b"boot-recovery"):
+        raise RuntimeError(f"Refusing to overwrite unexpected misc BCB command: {cur_cmd!r}")
+
+    after = bytearray(before)
+    after[:BCB_CMD_BYTES] = b"\x00" * BCB_CMD_BYTES
+    after[: len(CMD)] = CMD
+    after_bytes = bytes(after)
+
+    if dry_run:
+        print(f"[dry-run] Would write boot-recovery BCB to {dev_path} (current={cur_cmd!r})")
+        return
+
+    was_ro = False
+    is_blk = stat.S_ISBLK(os.stat(dev_path).st_mode)
+    if is_blk:
+        ro_fd = os.open(dev_path, os.O_RDONLY)
+        try:
+            buf = array.array("i", [0])
+            fcntl.ioctl(ro_fd, BLKROGET, buf, True)
+            was_ro = buf[0] != 0
+            if was_ro:
+                buf[0] = 0
+                fcntl.ioctl(ro_fd, BLKROSET, buf, False)
+        finally:
+            os.close(ro_fd)
+
+    try:
+        with open(dev_path, "r+b", buffering=0) as f:
+            f.seek(0)
+            f.write(after_bytes)
+            f.flush()
+            os.fsync(f.fileno())
+            f.seek(0)
+            verify = f.read(SECTOR_BYTES)
+        if verify != after_bytes:
+            with open(dev_path, "r+b", buffering=0) as f:
+                f.seek(0)
+                f.write(before)
+                f.flush()
+                os.fsync(f.fileno())
+            raise RuntimeError("misc BCB readback mismatch; restored previous sector")
+        print(f"Verified boot-recovery BCB written to {dev_path}")
+    finally:
+        if is_blk and was_ro:
+            ro_fd = os.open(dev_path, os.O_RDONLY)
+            try:
+                buf = array.array("i", [1])
+                fcntl.ioctl(ro_fd, BLKROSET, buf, False)
+            finally:
+                os.close(ro_fd)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--misc", type=Path, help="Override misc block device path (for testing)")
+    p.add_argument("--dry-run", action="store_true", help="Inspect misc without writing or rebooting")
+    p.add_argument("--no-reboot", action="store_true", help="Write BCB but do not trigger reboot")
+    args = p.parse_args()
+
+    dev = args.misc or find_misc_device()
+    write_boot_recovery_bcb(dev, dry_run=args.dry_run)
+    if not args.dry_run and not args.no_reboot:
+        subprocess.run(["systemctl", "reboot"], check=True)
+
+
+if __name__ == "__main__":
+    main()

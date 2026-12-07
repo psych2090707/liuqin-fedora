@@ -1,0 +1,105 @@
+From 6c17f7331d55e88bd118ba665a7c86554ab6255f Mon Sep 17 00:00:00 2001
+From: test <test@localhost>
+Date: Sun, 6 Dec 2026 16:21:13 +0800
+Subject: [PATCH] drm/msm: bound GMU fault dump retry and force off hung GPU
+ (kit 0081)
+
+---
+ drivers/gpu/drm/msm/adreno/a6xx_gmu.c | 12 ++++++------
+ drivers/gpu/drm/msm/adreno/a6xx_hfi.c | 10 +++++-----
+ 2 files changed, 11 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+index a0fcd05..714137a 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -400,7 +400,7 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
+ {
+ 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+ 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+-	int ret;
++	int ret, attempt;
+ 	u32 val;
+ 	int request, ack;
+ 
+@@ -430,7 +430,7 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
+ 	/* Trigger the equested OOB operation */
+ 	gmu_write(gmu, REG_A6XX_GMU_HOST2GMU_INTR_SET, 1 << request);
+ 
+-	do {
++	for (attempt = 0; attempt < 2; attempt++) {
+ 		/* Wait for the acknowledge interrupt */
+ 		ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
+ 			val & (1 << ack), 100, 10000);
+@@ -438,7 +438,7 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
+ 		if (!ret)
+ 			break;
+ 
+-		if (completion_done(&a6xx_gpu->base.fault_coredump_done))
++		if (attempt || completion_done(&a6xx_gpu->base.fault_coredump_done))
+ 			break;
+ 
+ 		/* We may timeout because the GMU is temporarily wedged from
+@@ -447,9 +447,9 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
+ 		 */
+ 		/* Recovery may hold gpu->lock, needed by the fault dump worker. */
+ 		if (!wait_for_completion_timeout(&a6xx_gpu->base.fault_coredump_done,
+-						 msecs_to_jiffies(2000)))
++						 msecs_to_jiffies(1000)))
+ 			break;
+-	} while (true);
++	}
+ 
+ 	if (ret)
+ 		DRM_DEV_ERROR(gmu->dev,
+@@ -1507,7 +1507,7 @@ int a6xx_gmu_stop(struct a6xx_gpu *a6xx_gpu)
+ 	 * Force the GMU off if we detected a hang, otherwise try to shut it
+ 	 * down gracefully
+ 	 */
+-	if (gmu->hung)
++	if (gmu->hung || a6xx_gpu->hung)
+ 		a6xx_gmu_force_off(gmu);
+ 	else
+ 		a6xx_gmu_shutdown(gmu);
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+index 5db6cad..719d55c 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+@@ -113,11 +113,11 @@ static int a6xx_hfi_queue_write(struct a6xx_gmu *gmu,
+ 
+ static int a6xx_hfi_wait_for_msg_interrupt(struct a6xx_gmu *gmu, u32 id, u32 seqnum)
+ {
+-	int ret;
++	int ret, attempt;
+ 	u32 val;
+ 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+ 
+-	do {
++	for (attempt = 0; attempt < 2; attempt++) {
+ 		/* Wait for a response */
+ 		ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
+ 			val & A6XX_GMU_GMU2HOST_INTR_INFO_MSGQ, 100, 1000000);
+@@ -125,7 +125,7 @@ static int a6xx_hfi_wait_for_msg_interrupt(struct a6xx_gmu *gmu, u32 id, u32 seq
+ 		if (!ret)
+ 			break;
+ 
+-		if (completion_done(&a6xx_gpu->base.fault_coredump_done))
++		if (attempt || completion_done(&a6xx_gpu->base.fault_coredump_done))
+ 			break;
+ 
+ 		/* We may timeout because the GMU is temporarily wedged from
+@@ -134,9 +134,9 @@ static int a6xx_hfi_wait_for_msg_interrupt(struct a6xx_gmu *gmu, u32 id, u32 seq
+ 		 */
+ 		/* Recovery may hold gpu->lock, needed by the fault dump worker. */
+ 		if (!wait_for_completion_timeout(&a6xx_gpu->base.fault_coredump_done,
+-						 msecs_to_jiffies(2000)))
++						 msecs_to_jiffies(1000)))
+ 			break;
+-	} while (true);
++	}
+ 
+ 	if (ret) {
+ 		DRM_DEV_ERROR(gmu->dev,
+-- 
+2.56.1
+

@@ -31,25 +31,22 @@ privileges=${LIUQIN_INSTALL_PRIVILEGES:-/usr/lib/liuqin/install-privileges.sh}
 # always has the helper at the absolute path above.
 [ -f "$privileges" ] || privileges=$(dirname "$0")/install-privileges.sh
 . "$privileges"
-usage='usage: install-root.sh BOOT_ID ROOTFS_URL SHA256 BYTES ERASE-LIUQIN-USERDATA ROOT_PARTNAME HOME_PARTNAME [ENABLE-USB-RESCUE] [KEEP-HOME] [BATTERY-UNAVAILABLE-OK] [SWITCH-STORE ubuntu URL SHA256 BYTES android URL SHA256 BYTES]'
+usage='usage: install-root.sh BOOT_ID ROOTFS_URL SHA256 BYTES ERASE-LIUQIN-USERDATA ROOT_PARTNAME HOME_PARTNAME [ENABLE-USB-RESCUE] [KEEP-HOME] [BATTERY-UNAVAILABLE-OK] [SWITCH-STORE ubuntu URL SHA256 BYTES android URL SHA256 BYTES | DUAL-BOOT-STORE PARTNAME fedora URL SHA256 BYTES hyperos URL SHA256 BYTES]'
 [ "$#" -ge 7 ] || die "$usage"
 [ "$5" = ERASE-LIUQIN-USERDATA ] || die 'explicit data-erasure acknowledgement required'
 root_name=$6
 home_name=$7
-# The options follow the seven fixed arguments.  ENABLE-USB-RESCUE and
-# KEEP-HOME may each be given once, in either order (the host sends them in
-# the order of the usage line).  KEEP-HOME reinstalls the system and keeps the
-# existing LIUQIN_HOME filesystem.  The dual layout adds the switch store: the
-# Ubuntu and Android boot images that liuqin-switch rotates through boot_a,
-# fetched from the host like the root archive.  SWITCH-STORE and its eight
-# fields are always last.
 rescue=
 keep_home=
 battery_unavailable_ok=
 store=
 switch_store=${0%/*}/install-switch-store.sh
+dual_boot_store=${0%/*}/install-dual-boot-store.sh
 store_ubuntu_url='' store_ubuntu_sha='' store_ubuntu_bytes=''
 store_android_url='' store_android_sha='' store_android_bytes=''
+dual_store_part=''
+dual_fedora_url='' dual_fedora_sha='' dual_fedora_bytes=''
+dual_hyperos_url='' dual_hyperos_sha='' dual_hyperos_bytes=''
 store_fields() { # SWITCH-STORE ubuntu URL SHA256 BYTES android URL SHA256 BYTES
 	shift
 	[ -f "$switch_store" ] || die 'the switch-store step is missing from the installer image'
@@ -58,6 +55,16 @@ store_fields() { # SWITCH-STORE ubuntu URL SHA256 BYTES android URL SHA256 BYTES
 	store=SWITCH-STORE
 	store_ubuntu_url=$2 store_ubuntu_sha=$3 store_ubuntu_bytes=$4
 	store_android_url=$6 store_android_sha=$7 store_android_bytes=$8
+}
+dual_store_fields() { # DUAL-BOOT-STORE PARTNAME fedora URL SHA256 BYTES hyperos URL SHA256 BYTES
+	shift
+	[ -f "$dual_boot_store" ] || die 'the dual-boot-store step is missing from the installer image'
+	dual_store_part=$1
+	shift
+	sh "$dual_boot_store" --check "$@"
+	store=DUAL-BOOT-STORE
+	dual_fedora_url=$2 dual_fedora_sha=$3 dual_fedora_bytes=$4
+	dual_hyperos_url=$6 dual_hyperos_sha=$7 dual_hyperos_bytes=$8
 }
 parse_options() { # the script's own arguments
 	shift 7
@@ -81,6 +88,11 @@ parse_options() { # the script's own arguments
 		SWITCH-STORE)
 			[ "$#" = 9 ] || die "$usage"
 			store_fields "$@"
+			return 0
+			;;
+		DUAL-BOOT-STORE)
+			[ "$#" = 10 ] || die "$usage"
+			dual_store_fields "$@"
 			return 0
 			;;
 		*) die "unsupported option: $1; $usage" ;;
@@ -463,20 +475,36 @@ fedora_desktop() { # <target root>
 	fi
 }
 root=$(find_part "$root_name")
-home=$(find_part "$home_name")
-[ "$root" != "$home" ] || die 'the system and home partitions must differ'
+home=
+if [ "$home_name" != - ]; then
+	home=$(find_part "$home_name")
+	[ "$root" != "$home" ] || die 'the system and home partitions must differ'
+elif [ -n "$keep_home" ]; then
+	die 'KEEP-HOME requires a separate home partition'
+fi
+boot_store_dev=
+if [ "$store" = DUAL-BOOT-STORE ]; then
+	boot_store_dev=$(find_part "$dual_store_part")
+	[ "$boot_store_dev" != "$root" ] || die 'linux_boot and linux_root must differ'
+	[ -z "$home" ] || [ "$boot_store_dev" != "$home" ] || die 'linux_boot and linux_home must differ'
+	boot_store_size=$(cat "/sys/class/block/${boot_store_dev##*/}/size")
+	case $boot_store_size in ''|*[!0-9]*) die 'boot store partition size is unavailable' ;; esac
+	[ "$boot_store_size" -ge 2097152 ] || die 'the linux_boot partition is smaller than 1 GiB —— 不支持该布局'
+fi
 node=${root##*/}
 size=$(cat "/sys/class/block/$node/size")
 case $size in ''|*[!0-9]*) die 'system partition size is unavailable' ;; esac
 [ "$size" -ge 33554432 ] || die 'the system partition is smaller than 16 GiB —— 不支持该布局'
-home_size=$(cat "/sys/class/block/${home##*/}/size")
-case $home_size in ''|*[!0-9]*) die 'home partition size is unavailable' ;; esac
-[ "$home_size" -ge 16777216 ] || die 'the home partition is smaller than 8 GiB —— 不支持该布局'
+if [ -n "$home" ]; then
+	home_size=$(cat "/sys/class/block/${home##*/}/size")
+	case $home_size in ''|*[!0-9]*) die 'home partition size is unavailable' ;; esac
+	[ "$home_size" -ge 16777216 ] || die 'the home partition is smaller than 8 GiB —— 不支持该布局'
+fi
 parent_path=$(/bin/busybox readlink -f "/sys/class/block/$node/.." 2>/dev/null || true)
 [ -n "$parent_path" ] || die 'the system partition parent disk is unavailable'
 parent=/dev/${parent_path##*/}
 [ -b "$parent" ] || die 'the system partition parent disk is missing'
-for target in "$root" "$home"; do
+for target in "$root" ${home:+"$home"} ${boot_store_dev:+"$boot_store_dev"}; do
 	device_number=$(cat "/sys/class/block/${target##*/}/dev")
 	awk -v device="$device_number" '$3 == device {found=1} END {exit !found}' /proc/self/mountinfo &&
 		die 'a target partition is mounted (including through a device alias)'
@@ -532,11 +560,16 @@ contract_validate
 archive=/mnt/install-download/rootfs.tar.gz
 mounted=false
 home_mounted=false
+boot_store_mounted=false
 opened=false
 persist_mounted=false
 download_mounted=false
 cleanup() {
 	sync
+	if [ "$boot_store_mounted" = true ]; then
+		umount /mnt/install-boot-store || return 1
+		boot_store_mounted=false
+	fi
 	if [ "$home_mounted" = true ]; then
 		umount /mnt/install-home || return 1
 		home_mounted=false
@@ -546,7 +579,8 @@ cleanup() {
 		mounted=false
 	fi
 	if [ "$opened" = true ]; then
-		/bin/busybox blockdev --setro "$home"
+		[ -z "$boot_store_dev" ] || /bin/busybox blockdev --setro "$boot_store_dev"
+		[ -z "$home" ] || /bin/busybox blockdev --setro "$home"
 		/bin/busybox blockdev --setro "$root"
 		/bin/busybox blockdev --setro "$parent"
 		opened=false
@@ -563,7 +597,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
 # A default /run tmpfs is too small for some complete desktop archives.
-mkdir -p /mnt/install-download /run/persist /mnt/install /mnt/install-home
+mkdir -p /mnt/install-download /run/persist /mnt/install /mnt/install-home /mnt/install-boot-store
 mount -t tmpfs -o "size=$(( $4 + 16777216 ))" tmpfs /mnt/install-download
 download_mounted=true
 /bin/busybox wget -O "$archive" "$2"
@@ -600,8 +634,14 @@ done
 /bin/busybox blockdev --setrw "$parent"
 opened=true
 /bin/busybox blockdev --setrw "$root"
-/bin/busybox blockdev --setrw "$home"
-prepare_home "$home" "$keep_home"
+if [ -n "$home" ]; then
+	/bin/busybox blockdev --setrw "$home"
+	prepare_home "$home" "$keep_home"
+fi
+if [ -n "$boot_store_dev" ]; then
+	/bin/busybox blockdev --setrw "$boot_store_dev"
+	/usr/sbin/mkfs.ext4 -F -L LIUQIN_BOOT -m 0 "$boot_store_dev"
+fi
 # A filesystem UUID is generated here so /etc/fstab names the home filesystem by
 # UUID (flat install contract); the root filesystem stays discoverable by LABEL=LIUQIN_ROOT
 # exactly as the boot image expects.
@@ -618,29 +658,39 @@ PERSIST_SRC=/run/persist sh /usr/lib/liuqin/provision.sh /mnt/install
 if [ "$rescue" = ENABLE-USB-RESCUE ]; then
 	touch /mnt/install/etc/liuqin-rescue-enabled
 fi
-# /home is a separate partition so that a later system reinstall can keep it.
-# nofail keeps a missing or unreadable home partition from holding up the boot
-# at the console-less first start.
-mount -t ext4 "$home" /mnt/install-home
-home_mounted=true
-home_uuid=$(fs_uuid "$home") ||
-	die 'could not read the home filesystem UUID' \
-		'—— 无法读取 home 文件系统的 UUID'
-if home_needs_skeleton /mnt/install-home "$keep_home" && [ -d /mnt/install/home ]; then
-	/usr/bin/tar -C /mnt/install/home -cf - . --numeric-owner --acls --xattrs \
-		--xattrs-include='*' | /usr/bin/tar -C /mnt/install-home -xf - \
-		--numeric-owner --same-owner --same-permissions --acls --xattrs --xattrs-include='*' \
-		--warning=no-timestamp
+if [ -n "$home" ]; then
+	# /home is a separate partition so that a later system reinstall can keep it.
+	# nofail keeps a missing or unreadable home partition from holding up the boot
+	# at the console-less first start.
+	mount -t ext4 "$home" /mnt/install-home
+	home_mounted=true
+	home_uuid=$(fs_uuid "$home") ||
+		die 'could not read the home filesystem UUID' \
+			'—— 无法读取 home 文件系统的 UUID'
+	if home_needs_skeleton /mnt/install-home "$keep_home" && [ -d /mnt/install/home ]; then
+		/usr/bin/tar -C /mnt/install/home -cf - . --numeric-owner --acls --xattrs \
+			--xattrs-include='*' | /usr/bin/tar -C /mnt/install-home -xf - \
+			--numeric-owner --same-owner --same-permissions --acls --xattrs --xattrs-include='*' \
+			--warning=no-timestamp
+	fi
 fi
-if [ -n "$store" ]; then
+if [ "$store" = SWITCH-STORE ]; then
 	sh "$switch_store" /mnt/install \
 		ubuntu "$store_ubuntu_url" "$store_ubuntu_sha" "$store_ubuntu_bytes" \
 		android "$store_android_url" "$store_android_sha" "$store_android_bytes"
+elif [ "$store" = DUAL-BOOT-STORE ]; then
+	mount -t ext4 "$boot_store_dev" /mnt/install-boot-store
+	boot_store_mounted=true
+	sh "$dual_boot_store" /mnt/install-boot-store \
+		fedora "$dual_fedora_url" "$dual_fedora_sha" "$dual_fedora_bytes" \
+		hyperos "$dual_hyperos_url" "$dual_hyperos_sha" "$dual_hyperos_bytes"
 fi
 {
 	printf '# Written by the liuqin installer. The root filesystem is mounted by\n'
 	printf '# the boot image, which finds it by LABEL=LIUQIN_ROOT.\n'
-	printf 'UUID=%s\t/home\text4\tdefaults,nofail,x-systemd.device-timeout=30s\t0\t2\n' "$home_uuid"
+	if [ -n "$home" ]; then
+		printf 'UUID=%s\t/home\text4\tdefaults,nofail,x-systemd.device-timeout=30s\t0\t2\n' "$home_uuid"
+	fi
 } >/mnt/install/etc/fstab
 chmod 0644 /mnt/install/etc/fstab
 # FEDORA: extraction, provisioning and first-boot state.
@@ -675,9 +725,11 @@ fedora_privileged_files /mnt/install /etc/liuqin-installer-privileges
 [ ! -e /mnt/install/var/lib/systemd/random-seed ] ||
 	die 'the installed root still ships var/lib/systemd/random-seed' \
 		'—— 安装结果仍带随机种子文件'
-/bin/busybox grep -q '^UUID=.*[[:space:]]/home[[:space:]]' /mnt/install/etc/fstab ||
-	die 'the installed /etc/fstab has no UUID-based /home entry' \
-		'—— 安装后的 /etc/fstab 没有按 UUID 的 /home 条目'
+if [ -n "$home" ]; then
+	/bin/busybox grep -q '^UUID=.*[[:space:]]/home[[:space:]]' /mnt/install/etc/fstab ||
+		die 'the installed /etc/fstab has no UUID-based /home entry' \
+			'—— 安装后的 /etc/fstab 没有按 UUID 的 /home 条目'
+fi
 umount /mnt/install || die 'could not unmount the read-only recheck mount'
 mounted=false
 trap - EXIT HUP INT TERM

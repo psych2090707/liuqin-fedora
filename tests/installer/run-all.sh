@@ -37,6 +37,7 @@ run 'host installer dry-run flow' python3 tests/installer/test-dry-run.py
 run 'installer tooling and simulator' python3 tests/installer/test-tools.py
 run 'extra-root overlay injection' python3 tests/installer/test-extra-root.py
 run 'agent install path (Windows prep and safety gates)' python3 tests/installer/test-agent-install.py
+run 'Route 3 dual-boot layout, store and recovery flow' python3 tests/installer/test-dual-boot.py
 
 # Root, /dev/fuse and fuse2fs are needed for the device-side install test; skip
 # it (not fail) where the host cannot provide them, as documented.

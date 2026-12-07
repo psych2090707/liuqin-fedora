@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Manage the linux_boot dual-boot store (registry.json, SHA256SUMS, boot images).
+
+Works on a mounted linux_boot directory (or offline staging directory).
+Never touches GPT or boot_b.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import struct
+import sys
+from pathlib import Path
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_boot_header(path: Path, sys_type: str) -> int:
+    hdr = path.read_bytes()[:64]
+    if len(hdr) < 64 or hdr[:8] != b"ANDROID!":
+        raise ValueError(f"{path}: invalid Android boot magic")
+    ver = struct.unpack_from("<I", hdr, 40)[0]
+    if sys_type == "linux" and ver != 2:
+        raise ValueError(f"{path}: expected boot header v2 for linux, got v{ver}")
+    if sys_type == "android" and ver not in (3, 4):
+        raise ValueError(f"{path}: expected boot header v3/v4 for android, got v{ver}")
+    return ver
+
+
+def atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def write_sha256sums(store: Path, registry: dict) -> None:
+    lines = []
+    for sys_entry in registry.get("systems", []):
+        rel = sys_entry["image"]
+        digest = sha256_file(store / rel)
+        if digest != sys_entry["boot_sha256"]:
+            raise ValueError(f"Digest mismatch for {rel}")
+        lines.append(f"{digest}  {rel}\n")
+    atomic_write(store / "SHA256SUMS", "".join(lines))
+
+
+def cmd_register(args):
+    store = args.store.resolve()
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "systems" / args.id).mkdir(parents=True, exist_ok=True)
+    (store / "transactions").mkdir(parents=True, exist_ok=True)
+
+    ver = check_boot_header(args.boot_img, args.type)
+    dst = store / "systems" / args.id / "boot.img"
+    shutil.copy2(args.boot_img, dst)
+    digest = sha256_file(dst)
+    size = dst.stat().st_size
+
+    reg_path = store / "registry.json"
+    if reg_path.is_file():
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    else:
+        reg = {"schema_version": 1, "default_id": args.id, "systems": []}
+
+    entry = {
+        "id": args.id,
+        "name": args.name,
+        "type": args.type,
+        "partition": args.partition,
+        "filesystem": args.filesystem,
+        "image": f"systems/{args.id}/boot.img",
+        "boot_sha256": digest,
+        "boot_bytes": size,
+        "header_version": ver,
+    }
+    systems = [s for s in reg.get("systems", []) if s.get("id") != args.id]
+    systems.append(entry)
+    reg["systems"] = systems
+    if args.set_default or not reg.get("default_id"):
+        reg["default_id"] = args.id
+
+    atomic_write(reg_path, json.dumps(reg, ensure_ascii=False, indent=2) + "\n")
+    write_sha256sums(store, reg)
+    print(f"Registered {args.id} ({args.name}): header=v{ver} size={size} sha256={digest[:16]}...")
+
+
+def cmd_verify(args):
+    store = args.store.resolve()
+    reg = json.loads((store / "registry.json").read_text(encoding="utf-8"))
+    for s in reg["systems"]:
+        p = store / s["image"]
+        ver = check_boot_header(p, s["type"])
+        digest = sha256_file(p)
+        if digest != s["boot_sha256"]:
+            raise SystemExit(f"FAIL: {s['id']} sha256 mismatch")
+        mark = "*" if s["id"] == reg.get("default_id") else " "
+        print(f"[{mark}] {s['id']:12s} v{ver}  {p.stat().st_size:10d} B  {digest[:16]}  {s['name']}")
+    print("Store verification OK.")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("register", help="Register or update an OS boot.img in linux_boot")
+    r.add_argument("--store", type=Path, required=True)
+    r.add_argument("--id", required=True)
+    r.add_argument("--name", required=True)
+    r.add_argument("--type", choices=("linux", "android"), required=True)
+    r.add_argument("--partition", required=True)
+    r.add_argument("--filesystem", default="ext4")
+    r.add_argument("--boot-img", type=Path, required=True)
+    r.add_argument("--set-default", action="store_true")
+    r.set_defaults(func=cmd_register)
+
+    v = sub.add_parser("verify", help="Verify all registered boot images and SHA256SUMS")
+    v.add_argument("--store", type=Path, required=True)
+    v.set_defaults(func=cmd_verify)
+
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

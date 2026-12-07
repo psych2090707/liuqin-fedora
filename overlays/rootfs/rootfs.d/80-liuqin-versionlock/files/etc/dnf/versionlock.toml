@@ -1,0 +1,64 @@
+version = "1.0"
+
+[[packages]]
+name = "libwacom"
+comment = "liuqin built-in SPI stylus mapping patch"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "2.19.0-2.fc45.liuqin1"
+
+[[packages]]
+name = "libwacom-data"
+comment = "liuqin built-in SPI stylus mapping data"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "2.19.0-2.fc45.liuqin1"
+
+[[packages]]
+name = "libadwaita"
+comment = "liuqin FD_MESA_DEBUG=flush constructor patch for Adreno 730"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "1.10.0-2.fc45"
+
+[[packages]]
+name = "libcamera"
+comment = "liuqin IFE680 HW ISP + AF + lens power-down patches"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "0.7.2-6.liuqin24.fc45"
+
+[[packages]]
+name = "libcamera-ipa"
+comment = "liuqin IFE680 HW ISP + AF + lens power-down patches"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "0.7.2-6.liuqin24.fc45"
+
+[[packages]]
+name = "libcamera-gstreamer"
+comment = "liuqin IFE680 HW ISP + AF + lens power-down patches"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "0.7.2-6.liuqin24.fc45"
+
+[[packages]]
+name = "libcamera-tools"
+comment = "liuqin IFE680 HW ISP + AF + lens power-down patches"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "0.7.2-6.liuqin24.fc45"

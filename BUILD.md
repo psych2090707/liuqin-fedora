@@ -4,32 +4,36 @@
 
 ## 构建内核
 
-本版采用 kernel.org 的 Linux 7.3.5。使用 `kernel/experiments/linux-7.3.5/build.sh` 按两份 `patches/series` 重放设备适配和 Ubuntu liuqin v0.8.0 增量，输出 `7.3.5-liuqin-upstream2`。完整镜像与内核 RPM 均传 `--bootargs kernel/experiments/linux-7.3.5/bootargs.txt`。源码归档摘要在该目录的 `source.json`，最终配置及 GNU Build ID 随版本提供。
+本版采用 kernel.org 的 Linux 7.3.7。使用 `kernel/experiments/linux-7.3.7/build.sh` 并传入 `LIUQIN_731_ADDON="$PWD/kernel/experiments/linux-7.3.7/media-stack"`，按队列重放设备适配、Ubuntu liuqin 增量、`kit-fixes/`（GMU HFI / WCN6855 蓝牙加固）与 `media-stack/`（前后摄 IFE680 硬件 ISP + GT9764 AF + 闪光灯 + Iris2 安全硬编与 DRC 修复 + LPASS 投票顺序），输出 `7.3.7-liuqin-upstream2`。完整镜像与内核 RPM 均传 `--bootargs kernel/experiments/linux-7.3.7/media-stack/bootargs.txt` 与 `--standby-dt`。源码归档摘要在 `kernel/experiments/linux-7.3.7/source.json`，最终配置及 GNU Build ID 随版本提供。
 
-把 Release 附件 `linux-7.3.5.tar.xz` 放到 `out/kernel-stable-upgrade/downloads/`。交叉编译器、配置种子和输入路径见内核目录及对应源码附件。内核编译使用无空格的独立工作目录。
+把 Release 附件 `linux-7.3.7.tar.xz` 放到 `out/kernel-stable-upgrade/downloads/`。内核编译使用无空格的独立工作目录。
+
+## 构建路线 3 双系统原生触控 Recovery
+
+双系统切换组件全部开源，位于 `tools/dual-boot-recovery/`：
+1. `daemon/`：静态 C11 守护进程 `liuqin-recovery-daemon` 与主机 ASan/UBSan 单元测试；
+2. `ui/`：LVGL 9.6.0 中文触控/按键界面与 `liuqin-ui-power`；
+3. `kernel/`：精简 Linux 7.3.7 Recovery 内核与 `liuqin_bootloader_panel.ko`；
+4. `build-recovery.py`：组装 `recovery-ram.img`（用于 RAM 试跑或公开导出去固件模板 `recovery-ram.base.img`）及本地注入原厂 `dtbo.img` + AVB RSA2048 签名的 `recovery-fixed.img`。
 
 ## 构建用户空间
 
-`mkosi/` 默认使用 Fedora 45 / GNOME；基础账户默认 `user`。完整镜像由 `scripts/build-image.sh` 注入内核/设备包和配置，公开默认值通过 `--public-image --user user` 选择。
+`mkosi/` 默认使用 Fedora 45 / GNOME；基础账户默认 `user`。完整镜像由 `scripts/build-image.sh` 注入内核/设备包、相机 EEPROM 校准覆盖层、Showtime `liuqin-video` 包装器、预编 `libadwaita` flush 补丁包及 `/etc/dnf/versionlock.toml`，公开默认值通过 `--public-image --user user` 选择。
 
-电源服务先用 `scripts/build-powerd.sh` 构建；它还会运行状态机测试。相应 Rust 工具链和依赖锁见 `rust/`。设备和移动栈软件包的配方在 `packaging/`，构建入口在 `scripts/`。
-
-构建完整系统需要 rootful Podman、mkosi 和 qemu-user/binfmt。这些用于交叉构建，离线构建脚本不会因此刷写平板。镜像输出、工作目录和依赖缓存应放在独立的新目录，保留原有备份。
+电源服务先用 `scripts/build-powerd.sh` 构建并运行 24 项状态机测试。设备和移动栈软件包的配方在 `packaging/`，构建入口在 `scripts/`。
 
 ## 准备公开包
 
-发布者先在构建主机生成完整候选并验证，再用 `tools/release/prepare-image.py export` 生成去固件的基础包。本版组装传 `--stock-audio DIR`，导出时也传相同参数，以移除全部原厂扬声器调音并写入本地恢复配方。公开版只包含经过筛选的源码、基础镜像和对应源码附件；带入本地固件或密码的安装包留在使用者电脑上。
-
-这一阶段记录原始 boot 结构和被移除文件的路径、摘要及元数据。使用者的 `prepare` 操作按这份清单恢复文件，保留数字属主、权限、ACL、capability 和 SELinux 扩展属性，并设置个人密码。
+发布者先在构建主机生成完整候选并验证，再用 `tools/release/prepare-image.py export --stock-audio DIR --recovery-ram recovery-ram.img` 生成去固件的基础包。导出会移除 rootfs、boot/installer/recovery 三个 ramdisk 中的全部受限厂商固件与原厂扬声器调音，并写入本地恢复配方；小米专有 `dtbo.img`、HyperOS `boot.img` 与私人 AVB 密钥绝不进入公开包。
 
 ## 检查产物
 
-已有检查覆盖 ext4 一致性、必要目录、内核与模块匹配、Android v2 结构、两份 ramdisk 的契约，以及去固件/补齐的完整文件比较。实际产物回归入口为：
+已有检查覆盖 ext4 一致性、必要目录、内核与模块匹配、Android v2 结构、去固件/补齐往返、单/双系统布局规划与 fake-fastboot 演练。回归入口：
 
 ```sh
 scripts/check-docs.sh --quiet
+sh tests/installer/run-all.sh
 python3 tests/release/test-public-image.py --help
-python3 tests/installer/test-dry-run.py
 ```
 
 测试只操作临时文件和模拟 Fastboot。实机首次安装、唤醒、续航和恢复测试仍须分别记录，不能由离线通过代替。

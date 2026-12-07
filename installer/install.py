@@ -165,6 +165,7 @@ def fastboot_executable(args=None):
 DUAL_UBUNTU_SLOT = 'a'
 DUAL_FALLBACK_SLOT = 'b'
 LINUX_ONLY_UBUNTU_SLOT = 'b'
+RECOVERY_PARTITION_BYTES = 104857600
 # The stock (or --android-boot) boot image is not flashed in the dual layout:
 # it is stored for liuqin-switch and served to the RAM installer under this name.
 ANDROID_BOOT_IMAGE = 'boot.img'
@@ -343,11 +344,13 @@ def parse_arguments(argv=None):
     parser.add_argument('--erase-userdata', action='store_true')
     parser.add_argument('--layout', choices=list(layout.MODES),
                         help='linux-only: Fedora is the only system. '
-                             'dual: keep a stock Android alongside it; both boot from slot A')
+                             'dual-boot: Route 3 HyperOS + Fedora with fixed native touch recovery_a. '
+                             'dual: legacy upstream switch-store dual layout')
     parser.add_argument('--android-size', help='Android userdata size as NNG or NN%% '
-                                               '(0 deletes the partition; default 96G dual, 0 linux-only)')
-    parser.add_argument('--root-size', help='linux_root size as NNG or NN%% (default 32G); '
-                                            'linux_home takes the remainder')
+                                               '(0 deletes the partition; default 50%% dual-boot, 96G dual, 0 linux-only)')
+    parser.add_argument('--boot-store-size', help='Route 3 dual-boot linux_boot size as NNG or NNM (default 2G)')
+    parser.add_argument('--root-size', help='linux_root size as NNG or NN%% '
+                                            '(default 32G linux-only/dual; 0 = remainder for dual-boot)')
     parser.add_argument('--keep-home', action='store_true',
                         help='Reinstall the system on an existing split layout and keep linux_home')
     parser.add_argument('--rom-dir', type=Path,
@@ -397,6 +400,11 @@ def reference_plan(parser, args):
     disk = layout.reference_stock_disk()
     region = disk.usable_end - disk.by_name(layout.USERDATA_NAME).start
     try:
+        if args.layout == 'dual-boot':
+            android, root, boot_store = layout.resolve_sizes(
+                args.layout, args.android_size, args.root_size, region,
+                boot_store=args.boot_store_size or 'default')
+            return layout.plan_layout(disk, args.layout, android, root, boot_store=boot_store)
         android, root = layout.resolve_sizes(args.layout, args.android_size, args.root_size, region)
         return layout.plan_layout(disk, args.layout, android, root)
     except layout.LayoutError as error:
@@ -441,12 +449,14 @@ def validate_arguments(parser, args, preview=False):
     if preview:
         return
     if not args.layout:
-        parser.error('--layout linux-only|dual is required')
+        parser.error('--layout linux-only|dual-boot|dual is required')
     if args.layout == 'dual' and not args.rom_dir:
         parser.error('--layout dual needs --rom-dir pointing at an extracted stock Fastboot ROM'
                      ' —— 双系统模式必须提供原厂 ROM 目录，本项目不分发原厂镜像')
     if args.layout != 'dual' and args.rom_dir:
         parser.error('--rom-dir only applies to --layout dual')
+    if args.boot_store_size and args.layout != 'dual-boot':
+        parser.error('--boot-store-size only applies to --layout dual-boot')
 
 
 def boot_image_kind(header):
@@ -634,6 +644,11 @@ def device_capacity_checks(parser, args, fastboot, bundle):
         if reported != boot_bytes:
             raise RuntimeError(f'boot_{slot} is {reported} bytes, not the {boot_bytes} bytes of the pinned'
                                ' layout —— boot 分区大小与本项目验证过的设备不一致')
+    if args.layout == 'dual-boot':
+        rec_reported = partition_size('recovery_a')
+        if rec_reported != RECOVERY_PARTITION_BYTES:
+            raise RuntimeError(f'recovery_a is {rec_reported} bytes, not {RECOVERY_PARTITION_BYTES} bytes'
+                               ' —— recovery_a 分区大小与本项目验证过的设备不一致')
     largest = max((bundle / name).stat().st_size for name in ('boot.img', 'installer.img'))
     if largest > boot_bytes:
         raise RuntimeError('boot image exceeds the reported boot partition size'
@@ -769,8 +784,14 @@ def dry_run(parser, args, bundle, manifest):
             print('DRY-RUN: --simulate-gpt skips the on-disk identity checks'
                   ' (4096-byte sectors, 35 partitions); the Fastboot identity checks above ran.')
         region = disk.usable_end - disk.by_name(layout.USERDATA_NAME).start
-        android, root = layout.resolve_sizes(args.layout, args.android_size, args.root_size, region)
-        plan = layout.plan_layout(disk, args.layout, android, root)
+        if args.layout == 'dual-boot':
+            android, root, boot_store = layout.resolve_sizes(
+                args.layout, args.android_size, args.root_size, region,
+                boot_store=args.boot_store_size or 'default')
+            plan = layout.plan_layout(disk, args.layout, android, root, boot_store=boot_store)
+        else:
+            android, root = layout.resolve_sizes(args.layout, args.android_size, args.root_size, region)
+            plan = layout.plan_layout(disk, args.layout, android, root)
         print(plan.table(), flush=True)
         if planned is not None:
             confirm_plan(planned, plan)
@@ -798,7 +819,8 @@ def dry_run_steps(parser, args, bundle, manifest, plan, userdata_info, rom_image
     if args.no_backup:
         print('DRY-RUN: partition backups skipped by explicit --no-backup request.')
     else:
-        print('DRY-RUN: would back up boot_a, boot_b and persist into ' + str(args.backup))
+        backup_list = 'boot_a, boot_b, recovery_a and persist' if args.layout == 'dual-boot' else 'boot_a, boot_b and persist'
+        print(f'DRY-RUN: would back up {backup_list} into ' + str(args.backup))
         print('DRY-RUN: would save both GPT copies into ' + str(args.backup / 'gpt') +
               ' with a sha256 manifest')
     print('DRY-RUN: would boot the RAM installer: fastboot -s ' + args.serial + ' boot ' +
@@ -809,7 +831,7 @@ def dry_run_steps(parser, args, bundle, manifest, plan, userdata_info, rom_image
     if plan is not None:
         print('DRY-RUN RAM: sh /usr/lib/liuqin/install-layout.sh <boot_id> wipe-head ' +
               layout.USERDATA_NAME + ' ' + str(layout.WIPE_BYTES) +
-              ('; wipe-head ' + layout.METADATA_NAME if args.layout == 'dual' else ''))
+              ('; wipe-head ' + layout.METADATA_NAME if args.layout in ('dual', 'dual-boot') else ''))
         if userdata_info is not None:
             arguments = layout.sgdisk_arguments(plan, '<device>', userdata_info)
             print('DRY-RUN RAM: sh /usr/lib/liuqin/install-layout.sh <boot_id> apply persist ' +
@@ -824,8 +846,14 @@ def dry_run_steps(parser, args, bundle, manifest, plan, userdata_info, rom_image
         print('DRY-RUN: would compare every stock image digest on the tablet and flash only the'
               ' images whose bytes differ, to their _a partitions')
         print('DRY-RUN: would store the Android boot image on the installed root for liuqin-switch')
+    elif args.layout == 'dual-boot':
+        print('DRY-RUN: would populate linux_boot (LIUQIN_BOOT) with Fedora + HyperOS boot images and registry.json')
+        print('DRY-RUN: would flash fixed native touch recovery-fixed.img to recovery_a (leaving recovery_b untouched)')
     fastboot = make_fastboot(args, writes=False)
-    finish_in_fastboot(fastboot, args.layout, [], padded, padded_sha, boot_bytes)
+    rec_fixed = bundle / 'recovery-fixed.img' if args.layout == 'dual-boot' else None
+    finish_in_fastboot(fastboot, args.layout, [], padded, padded_sha, boot_bytes,
+                       recovery_image=rec_fixed,
+                       recovery_sha256=manifest['files'].get('recovery-fixed.img') if rec_fixed else None)
 
 
 def main(argv=None):
@@ -853,6 +881,17 @@ def main(argv=None):
     for name in BUNDLE_FILES:
         if sha(bundle / name) != manifest['files'][name]:
             raise RuntimeError('bundle checksum mismatch: ' + name + ' —— 包文件损坏或不完整，请重新下载')
+    if args.layout == 'dual-boot':
+        for name in ('recovery-fixed.img', 'android-boot.img'):
+            if name not in manifest['files'] or not (bundle / name).is_file():
+                raise RuntimeError(
+                    'dual-boot requires ' + name + ' in the prepared bundle; rerun '
+                    '`liuqin-install.py prepare --stock-rom <ROM>` first '
+                    '—— 双系统安装请先在 prepare 阶段传入 --stock-rom 以生成本地 recovery-fixed.img 与 android-boot.img')
+            if sha(bundle / name) != manifest['files'][name]:
+                raise RuntimeError('bundle checksum mismatch: ' + name)
+        if (bundle / 'recovery-fixed.img').stat().st_size != RECOVERY_PARTITION_BYTES:
+            raise RuntimeError('recovery-fixed.img is not exactly 100 MiB')
     # FEDORA: the optional Fedora bundle extension is validated when present;
     # an upstream-format bundle without it still passes this local check.
     fedora = manifest.get('fedora')
@@ -1026,6 +1065,8 @@ def main(argv=None):
         extra = {}
         if args.layout == 'dual':
             extra['/' + ANDROID_BOOT_URL] = rom_images[ANDROID_BOOT_IMAGE]['path']
+        elif args.layout == 'dual-boot':
+            extra['/' + ANDROID_BOOT_URL] = bundle / 'android-boot.img'
         if args.extra_root is not None:
             overlay_tar = Path(scratch.name) / 'extra-root.tar.gz'
             with tarfile.open(overlay_tar, 'w:gz') as archive:
@@ -1064,7 +1105,8 @@ def main(argv=None):
             print('Partition backups skipped by explicit --no-backup request.', flush=True)
         else:
             args.backup.mkdir(mode=0o700, parents=True)
-            for name in ('boot_a', 'boot_b', 'persist'):
+            backup_names = ('boot_a', 'boot_b', 'recovery_a', 'persist') if args.layout == 'dual-boot' else ('boot_a', 'boot_b', 'persist')
+            for name in backup_names:
                 backups[name + '.img'] = backup_partition(remote, args.backup, name)
             (args.backup / 'SHA256SUMS').write_text(''.join(f'{h}  {n}\n' for n, h in backups.items()))
             saved = backup_partition_table(device_layout, args.backup, args.serial)
@@ -1090,8 +1132,14 @@ def main(argv=None):
         else:
             layout.check_stock_device(disk)
             region = disk.usable_end - disk.by_name(layout.USERDATA_NAME).start
-            android, root = layout.resolve_sizes(args.layout, args.android_size, args.root_size, region)
-            plan = layout.plan_layout(disk, args.layout, android, root)
+            if args.layout == 'dual-boot':
+                android, root, boot_store = layout.resolve_sizes(
+                    args.layout, args.android_size, args.root_size, region,
+                    boot_store=args.boot_store_size or 'default')
+                plan = layout.plan_layout(disk, args.layout, android, root, boot_store=boot_store)
+            else:
+                android, root = layout.resolve_sizes(args.layout, args.android_size, args.root_size, region)
+                plan = layout.plan_layout(disk, args.layout, android, root)
             print(plan.table(), flush=True)
             confirm_plan(planned, plan)
             REPORT.set('partition-layout', 'first destructive step: userdata is cleared')
@@ -1137,7 +1185,10 @@ def main(argv=None):
         else:
             raise RuntimeError('Return to Fastboot not observed; boot partition was not flashed')
         REPORT.set('boot-flash', 'write the verified boot image and select the boot slot')
-        finish_in_fastboot(fastboot, args.layout, flashes, *padded_boot, boot_bytes)
+        rec_fixed = bundle / 'recovery-fixed.img' if args.layout == 'dual-boot' else None
+        finish_in_fastboot(fastboot, args.layout, flashes, *padded_boot, boot_bytes,
+                           recovery_image=rec_fixed,
+                           recovery_sha256=manifest['files'].get('recovery-fixed.img') if rec_fixed else None)
         REPORT.set('complete', 'installation commands completed; first boot is still unverified')
         print('Installation commands completed. First-boot verification is still required.')
     finally:
@@ -1151,7 +1202,7 @@ def main(argv=None):
 def boot_slots(mode):
     """The slots whose boot partition receives the project boot image, the
     booting slot first."""
-    if mode == 'dual':
+    if mode in ('dual', 'dual-boot'):
         return (DUAL_UBUNTU_SLOT, DUAL_FALLBACK_SLOT)
     return (LINUX_ONLY_UBUNTU_SLOT,)
 
@@ -1170,18 +1221,22 @@ def backup_partition(remote, directory, name):
     return expected
 
 
-def finish_in_fastboot(fastboot, mode, flashes, padded_image, padded_sha256, partition_bytes):
+def finish_in_fastboot(fastboot, mode, flashes, padded_image, padded_sha256, partition_bytes,
+                       recovery_image=None, recovery_sha256=None):
     """The fastboot tail of an installation, after the root is in place.
 
-    Stock images go to their _a partitions first, then the project boot image
-    -- zero-filled to the whole partition by pad_boot_image(), and checked
-    again here -- to every slot boot_slots() names, and only then is the
-    booting slot selected -- through the bootloader's own --set-active, the
-    one operation that keeps its slot attributes, type GUIDs and boot LUN
-    consistent.
+    Stock images go to their _a partitions first, then (for dual-boot) fixed
+    native touch recovery_a, then the project boot image -- zero-filled to the
+    whole partition by pad_boot_image(), and checked again here -- to every slot
+    boot_slots() names, and only then is the booting slot selected.
     """
     if padded_image.stat().st_size != partition_bytes or sha(padded_image) != padded_sha256:
         raise RuntimeError('the zero-filled boot image changed before it was flashed; boot_a was not written')
+    if mode == 'dual-boot':
+        if recovery_image is None or recovery_sha256 is None:
+            raise RuntimeError('dual-boot requires recovery-fixed.img before flashing')
+        if recovery_image.stat().st_size != RECOVERY_PARTITION_BYTES or sha(recovery_image) != recovery_sha256:
+            raise RuntimeError('recovery-fixed.img changed before flashing; recovery_a was not written')
     for name, entry in flashes:
         if entry['partition'] in ANDROID_FIRMWARE_PARTITIONS:
             path = Path(entry['path'])
@@ -1191,6 +1246,9 @@ def finish_in_fastboot(fastboot, mode, flashes, padded_image, padded_sha256, par
         source = 'supplied' if entry.get('override') else 'stock'
         print(f'Writing the {source} {name} to {entry["partition"]}...', flush=True)
         fastboot('flash', entry['partition'], str(entry['path']))
+    if mode == 'dual-boot':
+        print('Writing Route 3 native touch Recovery to recovery_a (leaving recovery_b untouched)...', flush=True)
+        fastboot('flash', 'recovery_a', str(recovery_image))
     slots = boot_slots(mode)
     for slot in slots:
         role = 'fallback copy of the ' if slot != slots[0] else ''
@@ -1201,17 +1259,14 @@ def finish_in_fastboot(fastboot, mode, flashes, padded_image, padded_sha256, par
 
 
 def install_root_command(boot_id, base_url, bundle, manifest, args, rom_images):
-    """The install-root.sh command line.
-
-    The seven fixed arguments come first, then the options in this order:
-    ENABLE-USB-RESCUE (--enable-rescue), KEEP-HOME (--keep-home: check and keep
-    the existing LIUQIN_HOME filesystem instead of formatting it),
-    BATTERY-UNAVAILABLE-OK (set after the Fastboot battery evidence below), and
-    in the dual layout SWITCH-STORE with its eight fields, which is always last.
-    """
+    """The install-root.sh command line."""
+    has_home = True
+    if args.layout == 'dual-boot':
+        has_home = bool(args.root_size and str(args.root_size).strip() not in ('0', '0G'))
+    home_arg = layout.HOME_NAME if has_home else '-'
     install = ['sh', '/usr/lib/liuqin/install-root.sh', boot_id, base_url + '/rootfs.tar.gz',
                manifest['files']['rootfs.tar.gz'], str((bundle / 'rootfs.tar.gz').stat().st_size),
-               'ERASE-LIUQIN-USERDATA', layout.ROOT_NAME, layout.HOME_NAME]
+               'ERASE-LIUQIN-USERDATA', layout.ROOT_NAME, home_arg]
     if args.enable_rescue:
         install.append('ENABLE-USB-RESCUE')
     if args.keep_home:
@@ -1221,6 +1276,13 @@ def install_root_command(boot_id, base_url, bundle, manifest, args, rom_images):
     if args.layout == 'dual':
         install += switch_store_arguments(base_url, manifest['files']['boot.img'], bundle / 'boot.img',
                                           rom_images[ANDROID_BOOT_IMAGE])
+    elif args.layout == 'dual-boot':
+        install += ['DUAL-BOOT-STORE', layout.BOOT_STORE_NAME,
+                    'fedora', base_url + '/boot.img', manifest['files']['boot.img'],
+                    str((bundle / 'boot.img').stat().st_size),
+                    'hyperos', base_url + '/' + ANDROID_BOOT_URL,
+                    manifest['files']['android-boot.img'],
+                    str((bundle / 'android-boot.img').stat().st_size)]
     return install
 
 

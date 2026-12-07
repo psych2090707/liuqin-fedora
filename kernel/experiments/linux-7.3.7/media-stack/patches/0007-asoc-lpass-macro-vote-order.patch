@@ -1,0 +1,289 @@
+From b6184945bac250ae214800ff8d857117fd29f5aa Mon Sep 17 00:00:00 2001
+From: test <test@localhost>
+Date: Sun, 6 Dec 2026 16:19:48 +0800
+Subject: [PATCH] asoc: lpass: vote M81 codec resources before enabling clocks
+ (kit 0109)
+
+---
+ sound/soc/codecs/lpass-macro-common.c | 52 +++++++++++++++++++++++++++
+ sound/soc/codecs/lpass-macro-common.h |  5 +++
+ sound/soc/codecs/lpass-rx-macro.c     | 19 +++++-----
+ sound/soc/codecs/lpass-tx-macro.c     | 19 +++++-----
+ sound/soc/codecs/lpass-va-macro.c     | 19 +++++-----
+ 5 files changed, 90 insertions(+), 24 deletions(-)
+
+diff --git a/sound/soc/codecs/lpass-macro-common.c b/sound/soc/codecs/lpass-macro-common.c
+index 7e59616..198e250 100644
+--- a/sound/soc/codecs/lpass-macro-common.c
++++ b/sound/soc/codecs/lpass-macro-common.c
+@@ -2,6 +2,7 @@
+ // Copyright (c) 2022, The Linux Foundation. All rights reserved.
+ 
+ #include <linux/cleanup.h>
++#include <linux/clk.h>
+ #include <linux/export.h>
+ #include <linux/module.h>
+ #include <linux/init.h>
+@@ -10,11 +11,60 @@
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ 
++#ifdef CONFIG_PM_CLK
++#include <linux/pm_clock.h>
++#include <linux/platform_data/liuqin.h>
++#endif
++
+ #include "lpass-macro-common.h"
+ 
+ static DEFINE_MUTEX(lpass_codec_mutex);
+ static enum lpass_codec_version lpass_codec_version;
+ 
++#ifdef CONFIG_PM_CLK
++int lpass_macro_pm_clks_init(struct device *dev)
++{
++	int ret;
++
++	/* M81 runtime PM uses the driver's existing, named clock references. */
++	if (liuqin_board_quirks())
++		return 0;
++
++	ret = devm_pm_clk_create(dev);
++	if (ret)
++		return ret;
++	ret = of_pm_clk_add_clks(dev);
++	return ret < 0 ? ret : 0;
++}
++EXPORT_SYMBOL_GPL(lpass_macro_pm_clks_init);
++
++int lpass_macro_pm_clks_set(struct device *dev, struct clk * const *clks,
++			    unsigned int count, bool enable)
++{
++	unsigned int i;
++	int ret = 0;
++
++	if (!liuqin_board_quirks())
++		return enable ? pm_clk_resume(dev) : pm_clk_suspend(dev);
++
++	if (enable) {
++		for (i = 0; i < count; i++) {
++			ret = clk_prepare_enable(clks[i]);
++			if (ret)
++				goto disable;
++		}
++		return 0;
++	}
++
++	i = count;
++disable:
++	while (i)
++		clk_disable_unprepare(clks[--i]);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(lpass_macro_pm_clks_set);
++#endif
++
+ struct lpass_macro *lpass_macro_pds_init(struct device *dev)
+ {
+ 	struct lpass_macro *l_pds;
+diff --git a/sound/soc/codecs/lpass-macro-common.h b/sound/soc/codecs/lpass-macro-common.h
+index 10ad682..cddc909 100644
+--- a/sound/soc/codecs/lpass-macro-common.h
++++ b/sound/soc/codecs/lpass-macro-common.h
+@@ -37,6 +37,11 @@ struct lpass_macro {
+ 	struct device *dcodec_pd;
+ };
+ 
++struct clk;
++int lpass_macro_pm_clks_init(struct device *dev);
++int lpass_macro_pm_clks_set(struct device *dev, struct clk * const *clks,
++			    unsigned int count, bool enable);
++
+ struct lpass_macro *lpass_macro_pds_init(struct device *dev);
+ void lpass_macro_pds_exit(struct lpass_macro *pds);
+ void lpass_macro_set_codec_version(enum lpass_codec_version version);
+diff --git a/sound/soc/codecs/lpass-rx-macro.c b/sound/soc/codecs/lpass-rx-macro.c
+index 1737d52..fd1b7f8 100644
+--- a/sound/soc/codecs/lpass-rx-macro.c
++++ b/sound/soc/codecs/lpass-rx-macro.c
+@@ -3878,14 +3878,10 @@ static int rx_macro_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = devm_pm_clk_create(dev);
++	ret = lpass_macro_pm_clks_init(dev);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = of_pm_clk_add_clks(dev);
+-	if (ret < 0)
+-		return ret;
+-
+ 	pm_runtime_set_autosuspend_delay(dev, 100);
+ 	pm_runtime_use_autosuspend(dev);
+ 	ret = devm_pm_runtime_enable(dev);
+@@ -3954,6 +3950,13 @@ static const struct of_device_id rx_macro_dt_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, rx_macro_dt_match);
+ 
++static int rx_macro_set_clocks(struct rx_macro *rx, bool enable)
++{
++	struct clk *clks[] = { rx->macro, rx->dcodec, rx->mclk, rx->npl, rx->fsgen };
++
++	return lpass_macro_pm_clks_set(rx->dev, clks, ARRAY_SIZE(clks), enable);
++}
++
+ static int rx_macro_runtime_suspend(struct device *dev)
+ {
+ 	struct rx_macro *rx = dev_get_drvdata(dev);
+@@ -3961,7 +3964,7 @@ static int rx_macro_runtime_suspend(struct device *dev)
+ 
+ 	regcache_cache_only(rx->regmap, true);
+ 
+-	ret = pm_clk_suspend(dev);
++	ret = rx_macro_set_clocks(rx, false);
+ 	if (ret) {
+ 		regcache_cache_only(rx->regmap, false);
+ 		return ret;
+@@ -3977,7 +3980,7 @@ static int rx_macro_runtime_resume(struct device *dev)
+ 	struct rx_macro *rx = dev_get_drvdata(dev);
+ 	int ret;
+ 
+-	ret = pm_clk_resume(dev);
++	ret = rx_macro_set_clocks(rx, true);
+ 	if (ret) {
+ 		regcache_cache_only(rx->regmap, true);
+ 		regcache_mark_dirty(rx->regmap);
+@@ -3989,7 +3992,7 @@ static int rx_macro_runtime_resume(struct device *dev)
+ 	if (ret) {
+ 		regcache_cache_only(rx->regmap, true);
+ 		regcache_mark_dirty(rx->regmap);
+-		pm_clk_suspend(dev);
++		rx_macro_set_clocks(rx, false);
+ 		return ret;
+ 	}
+ 
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index a8e83eb..dcd3fb0 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -2328,14 +2328,10 @@ static int tx_macro_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err;
+ 
+-	ret = devm_pm_clk_create(dev);
++	ret = lpass_macro_pm_clks_init(dev);
+ 	if (ret)
+ 		goto err;
+ 
+-	ret = of_pm_clk_add_clks(dev);
+-	if (ret < 0)
+-		goto err;
+-
+ 	pm_runtime_set_autosuspend_delay(dev, 100);
+ 	pm_runtime_use_autosuspend(dev);
+ 	ret = devm_pm_runtime_enable(dev);
+@@ -2392,6 +2388,13 @@ static void tx_macro_remove(struct platform_device *pdev)
+ 	lpass_macro_pds_exit(tx->pds);
+ }
+ 
++static int tx_macro_set_clocks(struct tx_macro *tx, bool enable)
++{
++	struct clk *clks[] = { tx->macro, tx->dcodec, tx->mclk, tx->npl, tx->fsgen };
++
++	return lpass_macro_pm_clks_set(tx->dev, clks, ARRAY_SIZE(clks), enable);
++}
++
+ static int tx_macro_runtime_suspend(struct device *dev)
+ {
+ 	struct tx_macro *tx = dev_get_drvdata(dev);
+@@ -2399,7 +2402,7 @@ static int tx_macro_runtime_suspend(struct device *dev)
+ 
+ 	regcache_cache_only(tx->regmap, true);
+ 
+-	ret = pm_clk_suspend(dev);
++	ret = tx_macro_set_clocks(tx, false);
+ 	if (ret) {
+ 		regcache_cache_only(tx->regmap, false);
+ 		return ret;
+@@ -2415,7 +2418,7 @@ static int tx_macro_runtime_resume(struct device *dev)
+ 	struct tx_macro *tx = dev_get_drvdata(dev);
+ 	int ret;
+ 
+-	ret = pm_clk_resume(dev);
++	ret = tx_macro_set_clocks(tx, true);
+ 	if (ret) {
+ 		regcache_cache_only(tx->regmap, true);
+ 		regcache_mark_dirty(tx->regmap);
+@@ -2427,7 +2430,7 @@ static int tx_macro_runtime_resume(struct device *dev)
+ 	if (ret) {
+ 		regcache_cache_only(tx->regmap, true);
+ 		regcache_mark_dirty(tx->regmap);
+-		pm_clk_suspend(dev);
++		tx_macro_set_clocks(tx, false);
+ 		return ret;
+ 	}
+ 
+diff --git a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro.c
+index dbc5795..6009717 100644
+--- a/sound/soc/codecs/lpass-va-macro.c
++++ b/sound/soc/codecs/lpass-va-macro.c
+@@ -1621,14 +1621,10 @@ static int va_macro_probe(struct platform_device *pdev)
+ 			goto err;
+ 	}
+ 
+-	ret = devm_pm_clk_create(dev);
++	ret = lpass_macro_pm_clks_init(dev);
+ 	if (ret)
+ 		goto err;
+ 
+-	ret = of_pm_clk_add_clks(dev);
+-	if (ret < 0)
+-		goto err;
+-
+ 	pm_runtime_set_autosuspend_delay(dev, 100);
+ 	pm_runtime_use_autosuspend(dev);
+ 	ret = devm_pm_runtime_enable(dev);
+@@ -1716,6 +1712,13 @@ static void va_macro_remove(struct platform_device *pdev)
+ 	lpass_macro_pds_exit(va->pds);
+ }
+ 
++static int va_macro_set_clocks(struct va_macro *va, bool enable)
++{
++	struct clk *clks[] = { va->macro, va->dcodec, va->mclk, va->npl };
++
++	return lpass_macro_pm_clks_set(va->dev, clks, ARRAY_SIZE(clks), enable);
++}
++
+ static int va_macro_runtime_suspend(struct device *dev)
+ {
+ 	struct va_macro *va = dev_get_drvdata(dev);
+@@ -1723,7 +1726,7 @@ static int va_macro_runtime_suspend(struct device *dev)
+ 
+ 	regcache_cache_only(va->regmap, true);
+ 
+-	ret = pm_clk_suspend(dev);
++	ret = va_macro_set_clocks(va, false);
+ 	if (ret) {
+ 		regcache_cache_only(va->regmap, false);
+ 		return ret;
+@@ -1739,7 +1742,7 @@ static int va_macro_runtime_resume(struct device *dev)
+ 	struct va_macro *va = dev_get_drvdata(dev);
+ 	int ret, sret;
+ 
+-	ret = pm_clk_resume(dev);
++	ret = va_macro_set_clocks(va, true);
+ 	if (ret) {
+ 		regcache_cache_only(va->regmap, true);
+ 		regcache_mark_dirty(va->regmap);
+@@ -1752,7 +1755,7 @@ static int va_macro_runtime_resume(struct device *dev)
+ 	if (ret) {
+ 		regcache_cache_only(va->regmap, true);
+ 		regcache_mark_dirty(va->regmap);
+-		sret = pm_clk_suspend(dev);
++		sret = va_macro_set_clocks(va, false);
+ 		if (sret)
+ 			dev_err(va->dev,
+ 				"failed to suspend clocks after regcache sync failure: %d\n",
+-- 
+2.56.1
+

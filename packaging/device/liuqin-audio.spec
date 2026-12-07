@@ -17,7 +17,7 @@
 # scale (per-device protection calibration is provisioned from persist).
 
 Name:           liuqin-audio
-Version:        0.6.2
+Version:        0.6.3
 Release:        1%{?dist}
 Summary:        Xiaomi Pad 6 Pro (liuqin) AudioReach topology and ALSA UCM2 configuration
 License:        BSD-3-Clause AND MIT
@@ -105,6 +105,11 @@ install -D -m0644 %{SOURCE7} %{buildroot}%{_defaultdocdir}/%{name}/README.audio-
 %{_datadir}/pipewire/pipewire-pulse.conf.d/50-quad-upmix.conf
 
 %changelog
+* Sun Dec 06 2026 liuqin-fedora project <liuqin@localhost> - 0.6.3-1
+- Align CS35L41 UCM with OS2.0.6.0 stock settings: set Digital PCM Volume to
+  817 (0 dB instead of +12 dB overdrive), enable DRE, and toggle HW Noise Gate
+  (0x3f75 active / 0x0033 idle) via ALSA PCM hooks on both stereo and quad
+  profiles while preserving per-amp TDM slot routing and PipeWire upmix.
 * Fri Nov 13 2026 liuqin-fedora project <liuqin@localhost> - 0.6.2-1
 - Ship a PipeWire upmix drop-in so a stereo stream fills the rear pair on the
   four-channel profile; native 4.0 streams are unaffected.

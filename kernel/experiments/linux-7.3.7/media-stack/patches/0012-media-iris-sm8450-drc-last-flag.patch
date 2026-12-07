@@ -1,0 +1,82 @@
+From: Liuqin Maintainer <maintainer@local>
+Subject: [PATCH] media: iris: accept HFI_BUF_FW_FLAG_LAST for SM8450 DRC last
+
+SM8450 (Iris2) HFI Gen2 firmware predates the split HFI_BUF_FW_FLAG_PSC_LAST
+(0x20000000) flag used by VPU3 (SM8550+). During a dynamic resolution change
+(DRC), including GStreamer/Showtime seek-induced STREAMOFF/STREAMON restarts
+that emit HFI_CMD_SETTINGS_CHANGE while both queues are streaming, Iris2
+firmware marks the final output buffer with HFI_BUF_FW_FLAG_LAST (0x10000000).
+
+Mainline iris_hfi_gen2_handle_output_buffer() unconditionally routes
+HFI_BUF_FW_FLAG_LAST to iris_inst_sub_state_change_drain_last(), which returns
+-EINVAL when IRIS_INST_SUB_DRAIN is not set, forcing the decoder instance into
+IRIS_INST_ERROR and deadlocking GStreamer v4l2h264dec playback on seek(0).
+
+Add a platform quirk flag drc_uses_last_flag on sm8450_data (alongside
+resume_without_payload and enc_drain_no_success) so HFI_BUF_FW_FLAG_LAST and
+HFI_INFO_HFI_FLAG_DRAIN_LAST advance IRIS_INST_SUB_DRC_LAST when a DRC is
+active without an active DRAIN.
+
+Signed-off-by: Liuqin Maintainer <maintainer@local>
+---
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+index 264b569..36bc7e2 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+@@ -213,7 +213,12 @@ static int iris_hfi_gen2_handle_session_info(struct iris_inst *inst,
+ 		break;
+ 	case HFI_INFO_HFI_FLAG_DRAIN_LAST:
+ 		info = "drain last flag";
+-		ret = iris_inst_sub_state_change_drain_last(inst);
++		if (inst->core->iris_platform_data->drc_uses_last_flag &&
++		    (inst->sub_state & IRIS_INST_SUB_DRC) &&
++		    !(inst->sub_state & IRIS_INST_SUB_DRAIN))
++			ret = iris_inst_sub_state_change_drc_last(inst);
++		else
++			ret = iris_inst_sub_state_change_drain_last(inst);
+ 		break;
+ 	case HFI_INFO_HFI_FLAG_PSC_LAST:
+ 		info = "drc last flag";
+@@ -384,7 +389,16 @@ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
+ 	int ret;
+ 
+ 	if (hfi_buffer->flags & HFI_BUF_FW_FLAG_LAST) {
+-		ret = iris_inst_sub_state_change_drain_last(inst);
++		/*
++		 * Iris2 (SM8450) firmware predates HFI_BUF_FW_FLAG_PSC_LAST and
++		 * marks the final DRC output buffer with HFI_BUF_FW_FLAG_LAST.
++		 */
++		if (inst->core->iris_platform_data->drc_uses_last_flag &&
++		    (inst->sub_state & IRIS_INST_SUB_DRC) &&
++		    !(inst->sub_state & IRIS_INST_SUB_DRAIN))
++			ret = iris_inst_sub_state_change_drc_last(inst);
++		else
++			ret = iris_inst_sub_state_change_drain_last(inst);
+ 		if (ret)
+ 			return ret;
+ 	}
+diff --git a/drivers/media/platform/qcom/iris/iris_platform_common.h b/drivers/media/platform/qcom/iris/iris_platform_common.h
+index a11fd7d..d776c4c 100644
+--- a/drivers/media/platform/qcom/iris/iris_platform_common.h
++++ b/drivers/media/platform/qcom/iris/iris_platform_common.h
+@@ -330,6 +330,8 @@ struct iris_platform_data {
+ 	bool requires_secure_arp;
+ 	/* Iris2 encoder DRAIN replies may omit HFI_FW_FLAGS_SUCCESS. */
+ 	bool enc_drain_no_success;
++	/* Iris2 firmware predates PSC_LAST and marks DRC last with LAST. */
++	bool drc_uses_last_flag;
+ 	u32 max_session_count;
+ 	/* max number of macroblocks per frame supported */
+ 	u32 max_core_mbpf;
+diff --git a/drivers/media/platform/qcom/iris/iris_platform_vpu3x.c b/drivers/media/platform/qcom/iris/iris_platform_vpu3x.c
+index f21a850..421884d 100644
+--- a/drivers/media/platform/qcom/iris/iris_platform_vpu3x.c
++++ b/drivers/media/platform/qcom/iris/iris_platform_vpu3x.c
+@@ -169,6 +169,7 @@ const struct iris_platform_data sm8450_data = {
+ 	.enc_dpb_per_buffer = true,
+ 	.requires_secure_arp = true,
+ 	.enc_drain_no_success = true,
++	.drc_uses_last_flag = true,
+ 	.num_vpp_pipe = 4,
+ 	.max_session_count = 16,
+ 	.max_core_mbpf = ((8192 * 4320) / 256) * 2,

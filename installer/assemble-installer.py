@@ -49,6 +49,7 @@ RAM_SCRIPTS = (
     ('install-layout.sh', 'device-side GPT operations: report/geometry/backup-gpt/'
                           'restore-gpt/wipe-head/apply/digest'),
     ('install-switch-store.sh', 'dual layout: stores the two boot images for liuqin-switch'),
+    ('install-dual-boot-store.sh', 'Route 3 dual-boot: populates LIUQIN_BOOT partition with registry.json and boot images'),
     ('provision.sh', 'reads the factory persist partition read-only into the new root'),
 )
 CONTRACT_HEADER = 'LIUQIN_FEDORA_ROOT_CONTRACT_V2'

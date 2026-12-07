@@ -44,25 +44,34 @@ STOCK_PARTITION_COUNT = 35
 ALIGNMENT = 4 * MIB
 
 USERDATA_NAME = 'userdata'
+BOOT_STORE_NAME = 'linux_boot'
 ROOT_NAME = 'linux_root'
 HOME_NAME = 'linux_home'
+BOOT_STORE_LABEL = 'LIUQIN_BOOT'
 ROOT_LABEL = 'LIUQIN_ROOT'
 HOME_LABEL = 'LIUQIN_HOME'
 METADATA_NAME = 'metadata'
 LINUX_TYPECODE = '8300'
 
-# Partition numbers for the two new entries.  The stock table holds 64 entries
+# Partition numbers for the new entries.  The stock table holds 64 entries
 # and uses 35, so these are always free; addressing them by a fixed number
 # keeps the plan reproducible whether or not userdata is deleted.
+# In linux-only / legacy dual: 36=linux_root, 37=linux_home.
+# In Route 3 dual-boot: 36=linux_boot (LIUQIN_BOOT), 37=linux_root, [38=linux_home].
 ROOT_NUMBER = 36
 HOME_NUMBER = 37
+BOOT_STORE_NUMBER = 36
+DUAL_BOOT_ROOT_NUMBER = 37
+DUAL_BOOT_HOME_NUMBER = 38
 
 MIN_ANDROID = 16 * GIB
+MIN_BOOT_STORE = 1 * GIB
 MIN_ROOT = 16 * GIB
 MIN_HOME = 8 * GIB
 
-MODES = ('linux-only', 'dual')
-DEFAULT_SIZES = {'dual': ('96G', '32G'), 'linux-only': ('0', '32G')}
+MODES = ('linux-only', 'dual', 'dual-boot')
+DEFAULT_SIZES = {'dual': ('96G', '32G'), 'linux-only': ('0', '32G'), 'dual-boot': ('50%', '0')}
+DEFAULT_BOOT_STORE = '2G'
 
 # Bytes zeroed at the head of userdata and metadata so that Android reformats
 # them on first boot instead of finding stale FBE keys, and so that no stale
@@ -258,6 +267,7 @@ def classify(disk):
     it laid out itself and the untouched factory table.
     """
     userdata = disk.by_name(USERDATA_NAME)
+    boot_store = disk.by_name(BOOT_STORE_NAME)
     root = disk.by_name(ROOT_NAME)
     home = disk.by_name(HOME_NAME)
     last = disk.partitions[-1] if disk.partitions else None
@@ -265,7 +275,7 @@ def classify(disk):
         if last is not None and last.name in (ROOT_NAME, HOME_NAME):
             return 'split'
         return 'unknown'
-    if home is not None:
+    if home is not None or boot_store is not None:
         return 'unknown'
     if (userdata is not None and last is userdata
             and len(disk.partitions) == STOCK_PARTITION_COUNT
@@ -346,8 +356,8 @@ def _feasible(region, label, minimum, others):
             f'on this {human(region)} region')
 
 
-def plan_layout(disk, mode, android, root, keep_home=False):
-    """Compute the tail layout.  ``android`` and ``root`` are byte counts."""
+def plan_layout(disk, mode, android, root, keep_home=False, boot_store=0):
+    """Compute the tail layout.  ``android``, ``root`` and ``boot_store`` are byte counts."""
     if mode not in MODES:
         raise LayoutError('unknown layout mode: ' + str(mode))
     userdata = disk.by_name(USERDATA_NAME)
@@ -356,6 +366,58 @@ def plan_layout(disk, mode, android, root, keep_home=False):
     region_start = userdata.start
     region_end = disk.usable_end
     region = region_end - region_start
+    if mode == 'dual-boot':
+        if android == 0:
+            raise LayoutError('dual-boot layout needs a non-zero --android-size; use'
+                              ' --layout linux-only to remove Android entirely')
+        if boot_store == 0:
+            boot_store = parse_size(DEFAULT_BOOT_STORE, region)
+        if boot_store < MIN_BOOT_STORE:
+            raise LayoutError('--boot-store-size ' + human(boot_store) + ' is too small: '
+                              'linux_boot must be at least ' + human(MIN_BOOT_STORE))
+        if android < MIN_ANDROID:
+            raise LayoutError('--android-size ' + human(android) + ' is too small: '
+                              + _feasible(region, 'the Android userdata partition', MIN_ANDROID,
+                                          align_up(boot_store) + MIN_ROOT))
+        entries = []
+        cursor = region_start
+        ud_end = align_up(cursor + android)
+        entries.append(Entry(userdata.number, USERDATA_NAME, cursor, ud_end, 'shrink',
+                             f'shrink from {human(userdata.size)} '
+                             '(keep type GUID, unique GUID and attributes)'))
+        cursor = ud_end
+        boot_end = align_up(cursor + boot_store)
+        if boot_end + MIN_ROOT > region_end:
+            raise LayoutError(
+                'the requested sizes leave less than ' + human(MIN_ROOT) + ' for linux_root: '
+                + _feasible(region, 'the Android userdata partition', MIN_ANDROID,
+                            align_up(boot_store) + MIN_ROOT))
+        entries.append(Entry(BOOT_STORE_NUMBER, BOOT_STORE_NAME, cursor, boot_end, 'create',
+                             f'create ext4 LABEL={BOOT_STORE_LABEL} (Route 3 dual-boot store)'))
+        cursor = boot_end
+        if root == 0:
+            entries.append(Entry(DUAL_BOOT_ROOT_NUMBER, ROOT_NAME, cursor, region_end, 'create',
+                                 f'create ext4 LABEL={ROOT_LABEL} (Fedora system + /home)'))
+        else:
+            if root < MIN_ROOT:
+                raise LayoutError('--root-size ' + human(root) + ' is too small: '
+                                  + _feasible(region, 'linux_root', MIN_ROOT,
+                                              MIN_HOME + (cursor - region_start)))
+            root_end = align_up(cursor + root)
+            if root_end + MIN_HOME > region_end:
+                raise LayoutError(
+                    'the requested sizes leave less than ' + human(MIN_HOME) + ' for linux_home: '
+                    + _feasible(region, 'linux_root', MIN_ROOT, MIN_HOME + (cursor - region_start)))
+            entries.append(Entry(DUAL_BOOT_ROOT_NUMBER, ROOT_NAME, cursor, root_end, 'create',
+                                 f'create ext4 LABEL={ROOT_LABEL} (Fedora system)'))
+            entries.append(Entry(DUAL_BOOT_HOME_NUMBER, HOME_NAME, root_end, region_end, 'create',
+                                 f'create ext4 LABEL={HOME_LABEL} (mounted at /home)'))
+        for item in entries:
+            if item.end > region_end or item.start < region_start:
+                raise LayoutError('the computed layout leaves the usable area of the disk')
+            if item.start % disk.sector_size or item.end % disk.sector_size:
+                raise LayoutError('the computed layout is not a whole number of sectors')
+        return Plan(mode, disk, entries, region_start, region_end, keep_home)
     if mode == 'dual' and android == 0:
         raise LayoutError('dual layout needs a non-zero --android-size; use'
                           ' --layout linux-only to remove Android entirely')
@@ -463,8 +525,12 @@ def verify_preserved(before, after):
     return True
 
 
-def resolve_sizes(mode, android, root, region):
-    """Apply the per-mode defaults, then parse both sizes against the region."""
+def resolve_sizes(mode, android, root, region, boot_store=None):
+    """Apply the per-mode defaults, then parse sizes against the region."""
     default_android, default_root = DEFAULT_SIZES[mode]
-    return (parse_size(default_android if android is None else android, region),
-            parse_size(default_root if root is None else root, region))
+    a_bytes = parse_size(default_android if android is None else android, region)
+    r_bytes = parse_size(default_root if root is None else root, region)
+    if boot_store is None:
+        return (a_bytes, r_bytes)
+    b_bytes = parse_size(DEFAULT_BOOT_STORE if boot_store == 'default' else boot_store, region)
+    return (a_bytes, r_bytes, b_bytes)

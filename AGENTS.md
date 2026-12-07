@@ -11,8 +11,9 @@ first.
 - Prefer the single entry: `liuqin-install.py` on Linux, `install-liuqin.ps1`
   on Windows. Run doctor, fetch, firmware, prepare and `--dry-run` before any
   write; read `liuqin-install-report.json` instead of guessing from prose.
-- Verify the model is liuqin, the bootloader is unlocked and the layout is the
-  supported stock single-system layout before any write.
+- Verify the model is liuqin, the bootloader is unlocked and the layout is a
+  supported starting layout (`--layout linux-only` for single-boot or
+  `--layout dual-boot` for Route 3 dual-boot) before any write.
 - Never invent a device path, slot switch or partition change. Stop and ask
   the user when the layout, capacity, model or checksum differs.
 - Require a fresh backup and a rehearsal (`--dry-run`) before

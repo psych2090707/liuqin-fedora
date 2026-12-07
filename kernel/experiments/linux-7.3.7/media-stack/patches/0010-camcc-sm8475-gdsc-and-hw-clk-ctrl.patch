@@ -1,0 +1,133 @@
+From: liuqin Fedora adaptation <liuqin@localhost>
+Subject: [PATCH] clk: qcom: camcc-sm8450: align SM8475 camera GDSCs and hw_clk_ctrl
+
+Match the validated liuqin SM8475 camera clock/GDSC behavior (liuqin-linux-kit
+0001):
+- Use PWR_ON polling with RETAIN_FF_ENABLE and PWRSTS_OFF_ON for
+  sm8475_titan_top_gdsc and sm8475_ife_0_gdsc (PWRSTS_OFF_ON is required so
+  gdsc_enable() runs gdsc_force_mem_on() for IFE680 PIX pipeline SRAMs),
+  preserving firmware IFE0 GDSCR transition delays via clk_regs_configure.
+- Restore ife_1_gdsc and ife_2_gdsc to PWRSTS_OFF_ON (from 0006's PWRSTS_ON
+  bring-up workaround) so they do not hold parent titan_top_gdsc stuck on in
+  hardware when idle.
+- Enable hw_clk_ctrl on the active SM8475 camera RCGs (including front
+  mclk5 and csi2phytimer alongside rear mclk2 and csi3phytimer).
+---
+ drivers/clk/qcom/camcc-sm8450.c | 70 +++++++++++++++++++++++++++++++--
+ 1 file changed, 66 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/clk/qcom/camcc-sm8450.c b/drivers/clk/qcom/camcc-sm8450.c
+--- a/drivers/clk/qcom/camcc-sm8450.c
++++ b/drivers/clk/qcom/camcc-sm8450.c
+@@ -2988,9 +2988,9 @@ static struct gdsc ife_1_gdsc = {
+ 	.pd = {
+ 		.name = "ife_1_gdsc",
+ 	},
+-	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
++	.flags = RETAIN_FF_ENABLE,
+ 	.parent = &titan_top_gdsc.pd,
+-	.pwrsts = PWRSTS_ON,
++	.pwrsts = PWRSTS_OFF_ON,
+ };
+ 
+ static struct gdsc ife_2_gdsc = {
+@@ -3001,9 +3001,9 @@ static struct gdsc ife_2_gdsc = {
+ 	.pd = {
+ 		.name = "ife_2_gdsc",
+ 	},
+-	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
++	.flags = RETAIN_FF_ENABLE,
+ 	.parent = &titan_top_gdsc.pd,
+-	.pwrsts = PWRSTS_ON,
++	.pwrsts = PWRSTS_OFF_ON,
+ };
+ 
+ static struct gdsc sfe_0_gdsc = {
+@@ -3046,6 +3046,27 @@ static struct gdsc titan_top_gdsc = {
+ 	.pwrsts = PWRSTS_ON,
+ };
+ 
++static struct gdsc sm8475_titan_top_gdsc = {
++	.gdscr = 0x131dc,
++	.pd = {
++		.name = "titan_top_gdsc",
++	},
++	/* Preserve cape firmware timing: GDSCR boots as 0x22f001. */
++	.en_rest_wait_val = 0x2,
++	.en_few_wait_val = 0x2,
++	.clk_dis_wait_val = 0xf,
++	.flags = RETAIN_FF_ENABLE,
++	.pwrsts = PWRSTS_OFF_ON,
++};
++
++static struct gdsc sm8475_ife_0_gdsc = {
++	.gdscr = 0x11004,
++	.pd = { .name = "ife_0_gdsc" },
++	.flags = RETAIN_FF_ENABLE,
++	.parent = &sm8475_titan_top_gdsc.pd,
++	.pwrsts = PWRSTS_OFF_ON,
++};
++
+ static struct gdsc *cam_cc_sm8450_gdscs[] = {
+ 	[BPS_GDSC] = &bps_gdsc,
+ 	[IPE_0_GDSC] = &ipe_0_gdsc,
+@@ -3058,11 +3079,28 @@ static struct gdsc *cam_cc_sm8450_gdscs[] = {
+ 	[TITAN_TOP_GDSC] = &titan_top_gdsc,
+ };
+ 
++static void cam_cc_sm8450_clk_regs_configure(struct device *dev,
++					      struct regmap *regmap)
++{
++	u32 gdscr = 0;
++
++	if (!of_device_is_compatible(dev->of_node, "qcom,sm8475-camcc"))
++		return;
++
++	/* Match downstream: preserve firmware's IFE transition delays. */
++	regmap_read(regmap, sm8475_ife_0_gdsc.gdscr, &gdscr);
++	dev_dbg(dev, "IFE0 firmware GDSCR=%#x\n", gdscr);
++	sm8475_ife_0_gdsc.en_rest_wait_val = (gdscr >> 20) & 0xf;
++	sm8475_ife_0_gdsc.en_few_wait_val = (gdscr >> 16) & 0xf;
++	sm8475_ife_0_gdsc.clk_dis_wait_val = (gdscr >> 12) & 0xf;
++}
++
+ static const struct qcom_cc_driver_data cam_cc_sm8450_driver_data = {
+ 	.alpha_plls = cam_cc_sm8450_plls,
+ 	.num_alpha_plls = ARRAY_SIZE(cam_cc_sm8450_plls),
+ 	.clk_cbcrs = cam_cc_sm8450_critical_cbcrs,
+ 	.num_clk_cbcrs = ARRAY_SIZE(cam_cc_sm8450_critical_cbcrs),
++	.clk_regs_configure = cam_cc_sm8450_clk_regs_configure,
+ };
+ 
+ static const struct qcom_cc_desc cam_cc_sm8450_desc = {
+@@ -3087,6 +3125,30 @@ MODULE_DEVICE_TABLE(of, cam_cc_sm8450_match_table);
+ static int cam_cc_sm8450_probe(struct platform_device *pdev)
+ {
+ 	if (of_device_is_compatible(pdev->dev.of_node, "qcom,sm8475-camcc")) {
++		/* Enable HW clock control on active camera RCGs for SM8475. */
++		cam_cc_camnoc_axi_clk_src.hw_clk_ctrl = true;
++		cam_cc_mclk2_clk_src.hw_clk_ctrl = true;
++		cam_cc_mclk5_clk_src.hw_clk_ctrl = true;
++		cam_cc_ife_0_clk_src.hw_clk_ctrl = true;
++		cam_cc_fast_ahb_clk_src.hw_clk_ctrl = true;
++		cam_cc_csid_clk_src.hw_clk_ctrl = true;
++		cam_cc_cci_0_clk_src.hw_clk_ctrl = true;
++		cam_cc_cci_1_clk_src.hw_clk_ctrl = true;
++		cam_cc_cphy_rx_clk_src.hw_clk_ctrl = true;
++		cam_cc_csi2phytimer_clk_src.hw_clk_ctrl = true;
++		cam_cc_csi3phytimer_clk_src.hw_clk_ctrl = true;
++
++		/* Use SM8475 PWR_ON + RETAIN_FF GDSCs and reparent all children. */
++		cam_cc_sm8450_gdscs[IFE_0_GDSC] = &sm8475_ife_0_gdsc;
++		cam_cc_sm8450_gdscs[TITAN_TOP_GDSC] = &sm8475_titan_top_gdsc;
++		bps_gdsc.parent = &sm8475_titan_top_gdsc.pd;
++		ipe_0_gdsc.parent = &sm8475_titan_top_gdsc.pd;
++		sbi_gdsc.parent = &sm8475_titan_top_gdsc.pd;
++		ife_1_gdsc.parent = &sm8475_titan_top_gdsc.pd;
++		ife_2_gdsc.parent = &sm8475_titan_top_gdsc.pd;
++		sfe_0_gdsc.parent = &sm8475_titan_top_gdsc.pd;
++		sfe_1_gdsc.parent = &sm8475_titan_top_gdsc.pd;
++
+ 		/* Update CAMCC PLL0 */
+ 		cam_cc_pll0.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_LUCID_OLE];
+ 		cam_cc_pll0_out_even.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_LUCID_OLE];

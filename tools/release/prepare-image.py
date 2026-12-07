@@ -26,6 +26,7 @@ import subprocess
 import tarfile
 
 MAX_BOOT = 201326592
+RECOVERY_PARTITION_BYTES = 104857600
 ALLOWED_FIRMWARE = {'regulatory.db', 'regulatory.db.p7s',
                     'qcom/sm8450/Xiaomi-Pad-6-Pro-tplg.bin'}
 
@@ -220,6 +221,138 @@ def replace_ramdisk(data, ramdisk):
     return result
 
 
+def build_fixed_recovery_image(recovery_ram_bytes, dtbo_raw, out_path, avb_key_path=None, rollback_index=1):
+    """Assemble a 100 MiB Boot v2 fixed recovery_a image with embedded DTBO + RSA2048 AVB footer."""
+    if len(dtbo_raw) < 32 or struct.unpack_from('>I', dtbo_raw, 0)[0] != 0xD7B7AB1E:
+        raise ValueError('invalid stock dtbo.img (missing DTBO table magic 0xd7b7ab1e)')
+    dtbo_size = struct.unpack_from('>I', dtbo_raw, 4)[0]
+    if dtbo_size < 32 or dtbo_size > len(dtbo_raw):
+        raise ValueError(f'invalid DTBO total_size ({dtbo_size}) in stock dtbo.img')
+    dtbo_trimmed = dtbo_raw[:dtbo_size]
+
+    avbtool = shutil.which('avbtool')
+    openssl = shutil.which('openssl')
+    if not avbtool or not openssl:
+        raise ValueError(
+            'dual-boot fixed recovery assembly requires avbtool and openssl on PATH '
+            '—— 封装固定双系统 Recovery 需要本机安装 avbtool 与 openssl')
+
+    header, kernel, ramdisk, dtb = boot_parts(recovery_ram_bytes)
+    # Mark fixed_installer_version=1 in /etc/liuqin-native-recovery.json inside ramdisk
+    entries = read_cpio(ramdisk)
+    meta_key = 'etc/liuqin-native-recovery.json'
+    if meta_key in entries:
+        fields, payload = entries[meta_key]
+        meta = json.loads(payload.decode('utf-8'))
+        meta['fixed_installer_version'] = 1
+        entries[meta_key] = (fields, (json.dumps(meta, indent=2) + '\n').encode('utf-8'))
+        ramdisk = write_cpio(entries)
+
+    def align4096(n):
+        return (n + 4095) & ~4095
+
+    dtbo_offset = 4096 + align4096(len(kernel)) + align4096(len(ramdisk))
+    struct.pack_into('<I', header, 16, len(ramdisk))
+    struct.pack_into('<I', header, 1632, len(dtbo_trimmed))
+    struct.pack_into('<Q', header, 1636, dtbo_offset)
+    checksum = hashlib.sha1()
+    for payload in (kernel, ramdisk, b'', dtbo_trimmed, dtb):
+        checksum.update(payload)
+        checksum.update(struct.pack('<I', len(payload)))
+    header[576:608] = checksum.digest().ljust(32, b'\0')
+
+    raw_img = bytearray(header)
+    for payload in (kernel, ramdisk, dtbo_trimmed, dtb):
+        raw_img.extend(payload)
+        raw_img.extend(b'\0' * (-len(payload) % 4096))
+    if len(raw_img) > RECOVERY_PARTITION_BYTES - 128 * 1024:
+        raise ValueError(f'fixed recovery payload ({len(raw_img)} B) exceeds 100 MiB partition budget')
+
+    import tempfile as _tempfile
+    with _tempfile.TemporaryDirectory(prefix='liuqin-rec-avb-') as td:
+        stage_img = Path(td) / 'recovery.img'
+        stage_img.write_bytes(raw_img)
+        salt = digest(bytes(raw_img))
+        if avb_key_path is not None:
+            key = Path(avb_key_path).expanduser().resolve()
+            if not key.is_file():
+                key.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run([openssl, 'genrsa', '-out', str(key), '2048'],
+                               check=True, capture_output=True)
+                key.chmod(0o600)
+        else:
+            key = Path(td) / 'recovery-avb-rsa2048.pem'
+            subprocess.run([openssl, 'genrsa', '-out', str(key), '2048'],
+                           check=True, capture_output=True)
+            key.chmod(0o600)
+
+        subprocess.run([
+            avbtool, 'add_hash_footer',
+            '--image', str(stage_img),
+            '--partition_name', 'recovery',
+            '--partition_size', str(RECOVERY_PARTITION_BYTES),
+            '--algorithm', 'SHA256_RSA2048',
+            '--key', str(key),
+            '--salt', salt,
+            '--rollback_index', str(rollback_index),
+        ], check=True, capture_output=True)
+        subprocess.run([avbtool, 'verify_image', '--image', str(stage_img), '--key', str(key)],
+                       check=True, capture_output=True)
+        shutil.copyfile(stage_img, out_path)
+    if out_path.stat().st_size != RECOVERY_PARTITION_BYTES:
+        raise ValueError('fixed recovery image is not 100 MiB after AVB footer')
+
+
+def load_stock_dual_inputs(stock_rom=None, recovery_dtbo=None, android_boot=None):
+    """Load stock dtbo.img and boot.img from a Fastboot ROM dir/.tgz or explicit files."""
+    dtbo_bytes = None
+    boot_bytes = None
+    if stock_rom is not None:
+        src = Path(stock_rom).expanduser().resolve()
+        if src.is_dir():
+            for cand in (src / 'images/dtbo.img', src / 'dtbo.img'):
+                if cand.is_file():
+                    dtbo_bytes = cand.read_bytes()
+                    break
+            for cand in (src / 'images/boot.img', src / 'boot.img'):
+                if cand.is_file():
+                    boot_bytes = cand.read_bytes()
+                    break
+            if dtbo_bytes is None or boot_bytes is None:
+                # Also search one nested ROM directory inside extracted folder
+                for sub in sorted(src.iterdir()):
+                    if sub.is_dir():
+                        if dtbo_bytes is None and (sub / 'images/dtbo.img').is_file():
+                            dtbo_bytes = (sub / 'images/dtbo.img').read_bytes()
+                        if boot_bytes is None and (sub / 'images/boot.img').is_file():
+                            boot_bytes = (sub / 'images/boot.img').read_bytes()
+        elif src.is_file():
+            with tarfile.open(src, 'r:*') as tf:
+                for member in tf:
+                    if not member.isfile():
+                        continue
+                    base = PurePosixPath(member.name).name
+                    parent = PurePosixPath(member.name).parent.name
+                    if base == 'dtbo.img' and parent == 'images' and dtbo_bytes is None:
+                        dtbo_bytes = tf.extractfile(member).read()
+                    elif base == 'boot.img' and parent == 'images' and boot_bytes is None:
+                        boot_bytes = tf.extractfile(member).read()
+                    if dtbo_bytes is not None and boot_bytes is not None:
+                        break
+        else:
+            raise ValueError('--stock-rom path not found: ' + str(src))
+    if recovery_dtbo is not None:
+        dtbo_bytes = Path(recovery_dtbo).expanduser().resolve().read_bytes()
+    if android_boot is not None:
+        boot_bytes = Path(android_boot).expanduser().resolve().read_bytes()
+    if dtbo_bytes is None or boot_bytes is None:
+        raise ValueError('dual-boot preparation requires both dtbo.img and Android boot.img '
+                         '(pass --stock-rom <ROM dir or .tgz>, or both --recovery-dtbo and --android-boot)')
+    if len(boot_bytes) < 4096 or boot_bytes[:8] != b'ANDROID!' or len(boot_bytes) > MAX_BOOT:
+        raise ValueError('supplied Android boot.img is not a valid bounded Android boot image')
+    return dtbo_bytes, boot_bytes
+
+
 def read_cpio(compressed):
     with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
         data = stream.read(512 * 1024 * 1024 + 1)
@@ -362,11 +495,14 @@ def export_base(args):
                                  'source_sha256': expected, 'decode': None,
                                  'origin': 'stock-audio'}
     root_paths = {r['path'].lstrip('/'): r for r in provenance['files']}
+    recovery_ram = getattr(args, 'recovery_ram', None)
+    dual_boot_status = ('Route 3 native touch Recovery supported via local stock ROM preparation'
+                        if recovery_ram else 'not verified; not supported')
     result = {'format': 'liuqin-public-base/1', 'device': 'liuqin', 'release': '45',
               'desktop': 'gnome', 'desktop_user': args.user,
               'kernel_release': private['kernel_release'], 'kernel_build_id': args.kernel_build_id,
               'requires_local_preparation': True, 'device_ready': False,
-              'fresh_install_verified': False, 'dual_boot': 'not verified; not supported',
+              'fresh_install_verified': False, 'dual_boot': dual_boot_status,
               'firmware_source': {'repository': 'https://github.com/yzddmr6/xiaomipad-6pro-mainline',
                                   'commit': 'f5a535f5c1c980f042b58cb77467ff8f02a5518e',
                                   'subdirectory': 'device/firmware/usr/lib/firmware'},
@@ -374,10 +510,14 @@ def export_base(args):
     if stock_audio_source:
         result['stock_audio_source'] = stock_audio_source
     new_directory(args.out)
-    for filename in ('boot.img', 'installer.img'):
-        data = (bundle / filename).read_bytes()
-        if digest(data) != private['files'][filename]:
-            raise ValueError('private boot payload changed')
+    boot_inputs = [(fn, bundle / fn, private['files'][fn]) for fn in ('boot.img', 'installer.img')]
+    if recovery_ram:
+        rec_path = Path(recovery_ram).expanduser().resolve(strict=True)
+        boot_inputs.append(('recovery-ram.img', rec_path, file_digest(rec_path)))
+    for filename, src_path, expected_sha in boot_inputs:
+        data = src_path.read_bytes()
+        if digest(data) != expected_sha:
+            raise ValueError('private boot payload changed: ' + filename)
         _, _, ramdisk, _ = boot_parts(data)
         if replace_ramdisk(data, ramdisk) != data:
             raise ValueError('Android header identity roundtrip failed')
@@ -389,7 +529,7 @@ def export_base(args):
                 removed.append(dict(recipe, name=name, fields=fields, sha256=digest(payload)))
                 del entries[name]
         if not removed:
-            raise ValueError('expected vendor firmware in each private ramdisk')
+            raise ValueError('expected vendor firmware in each private ramdisk: ' + filename)
         result['ramdisk_restore'][filename] = removed
         template = filename.replace('.img', '.base.img')
         (args.out / template).write_bytes(replace_ramdisk(data, write_cpio(entries)))
@@ -526,19 +666,56 @@ def prepare(args):
     if not found_shadow:
         raise ValueError('desktop user was not found in the image shadow file')
     files = {n: file_digest(args.out / n) for n in ('boot.img', 'installer.img', 'rootfs.tar.gz')}
+    supported_layouts = ['linux-only']
+    dual_boot_meta = None
+    if 'recovery-ram.img' in manifest['ramdisk_restore']:
+        files['recovery-ram.img'] = file_digest(args.out / 'recovery-ram.img')
+    stock_rom = getattr(args, 'stock_rom', None)
+    recovery_dtbo = getattr(args, 'recovery_dtbo', None)
+    android_boot = getattr(args, 'android_boot', None)
+    if stock_rom is not None or recovery_dtbo is not None or android_boot is not None:
+        if 'recovery-ram.img' not in manifest['ramdisk_restore']:
+            raise ValueError('this public base image does not include recovery-ram.base.img for dual-boot')
+        dtbo_raw, android_boot_raw = load_stock_dual_inputs(stock_rom, recovery_dtbo, android_boot)
+        (args.out / 'android-boot.img').write_bytes(android_boot_raw)
+        build_fixed_recovery_image(
+            (args.out / 'recovery-ram.img').read_bytes(),
+            dtbo_raw,
+            args.out / 'recovery-fixed.img',
+            avb_key_path=getattr(args, 'avb_key', None),
+            rollback_index=1,
+        )
+        files['android-boot.img'] = file_digest(args.out / 'android-boot.img')
+        files['recovery-fixed.img'] = file_digest(args.out / 'recovery-fixed.img')
+        supported_layouts.append('dual-boot')
+        dual_boot_meta = {
+            'route': 3,
+            'recovery_partition': 'recovery_a',
+            'recovery_bytes': RECOVERY_PARTITION_BYTES,
+            'android_boot_sha256': files['android-boot.img'],
+            'recovery_fixed_sha256': files['recovery-fixed.img'],
+        }
+    layout_note = ('unverified fresh installation; linux-only and Route 3 dual-boot prepared'
+                   if 'dual-boot' in supported_layouts
+                   else 'unverified fresh installation; linux-only experimental')
     bundle = {'format': 'liuqin-bundle/1', 'device': 'liuqin', 'name': args.out.name,
               'status': 'OFFLINE_BUILT',
               'kernel_release': manifest['kernel_release'], 'device_ready': False,
-              'tested_storage_layout': 'unverified fresh installation; linux-only experimental',
+              'tested_storage_layout': layout_note,
               'offline_only': True, 'project_dirty': False, 'files': files,
-              'supported_layouts': ['linux-only'],
+              'supported_layouts': supported_layouts,
               'file_bytes': {n: (args.out / n).stat().st_size for n in files},
               'fedora': {'release': '45', 'contract': '/etc/liuqin-fedora-root.contract'},
               'redistribution': 'private-local-only: user-supplied vendor firmware and personal password hash',
               'requires_local_preparation': False}
+    if dual_boot_meta is not None:
+        bundle['dual_boot'] = dual_boot_meta
     (args.out / 'bundle.json').write_text(json.dumps(bundle, indent=2) + '\n')
     write_checksums(args.out)
-    print('PRIVATE local install bundle prepared. Do not upload this directory or share it.')
+    if 'dual-boot' in supported_layouts:
+        print('PRIVATE local install bundle prepared (linux-only + dual-boot). Do not upload or share it.')
+    else:
+        print('PRIVATE local install bundle prepared. Do not upload this directory or share it.')
 
 
 def main():
@@ -551,6 +728,8 @@ def main():
     export.add_argument('--firmware-manifest', type=Path, required=True)
     export.add_argument('--stock-audio', type=Path,
                         help='private stock ROM audio files; stripped and required for local preparation')
+    export.add_argument('--recovery-ram', type=Path,
+                        help='private Route 3 recovery-ram.img; vendor firmware stripped into recovery-ram.base.img')
     export.add_argument('--kernel-build-id', required=True)
     export.add_argument('--user', default='user')
     export.add_argument('--out', type=Path, required=True)
@@ -562,6 +741,15 @@ def main():
     local.add_argument('--password-file', type=Path, metavar='FILE',
                        help='read the new tablet password from a private file instead of prompting '
                             '(for an agent; the file must not be world-readable on Unix)')
+    local.add_argument('--stock-rom', type=Path, metavar='PATH',
+                       help='local HyperOS Fastboot ROM (.tgz or extracted dir) to prepare Route 3 dual-boot '
+                            '(extracts dtbo.img + boot.img and builds recovery-fixed.img locally)')
+    local.add_argument('--recovery-dtbo', type=Path, metavar='FILE',
+                       help='explicit stock dtbo.img (alternative to --stock-rom, pair with --android-boot)')
+    local.add_argument('--android-boot', type=Path, metavar='FILE',
+                       help='explicit stock Android boot.img (alternative to --stock-rom, pair with --recovery-dtbo)')
+    local.add_argument('--avb-key', type=Path, metavar='FILE',
+                       help='optional local RSA2048 PEM key for AVB signing of recovery-fixed.img')
     local.add_argument('--check', action='store_true', help='only verify, no password prompt or outputs')
     verify = commands.add_parser('verify', help='check the public base payload hashes')
     verify.add_argument('--base', type=Path, required=True)

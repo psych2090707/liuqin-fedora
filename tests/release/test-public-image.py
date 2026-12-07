@@ -67,6 +67,7 @@ def main():
     parser.add_argument('--base', required=True, type=Path)
     parser.add_argument('--private-bundle', required=True, type=Path)
     parser.add_argument('--firmware', required=True, type=Path)
+    parser.add_argument('--recovery-ram', type=Path)
     parser.add_argument('--roundtrip', action='store_true')
     args = parser.parse_args()
     manifest = p.load_verified(args.base)
@@ -98,7 +99,10 @@ def main():
     shadow = dict((r.split(':')[0], r.split(':')[1]) for r in public_special['etc/shadow'].decode().splitlines())
     assert shadow['user'].startswith(('!', '*')) and shadow['root'].startswith(('!', '*'))
     for filename, records in manifest['ramdisk_restore'].items():
-        private_bytes = (args.private_bundle / filename).read_bytes()
+        if filename == 'recovery-ram.img' and args.recovery_ram:
+            private_bytes = args.recovery_ram.read_bytes()
+        else:
+            private_bytes = (args.private_bundle / filename).read_bytes()
         base_bytes = (args.base / filename.replace('.img', '.base.img')).read_bytes()
         _, kernel, ramdisk, dtb = p.boot_parts(private_bytes)
         _, public_kernel, public_ramdisk, public_dtb = p.boot_parts(base_bytes)
@@ -111,11 +115,14 @@ def main():
             entries[r['name']] = (r['fields'], p.local_payload(args.firmware, r))
         assert originals == entries, 'ramdisk restoration changed content or metadata'
         assert p.read_cpio(p.write_cpio(entries)) == entries
-        image = gzip.decompress(kernel) if kernel[:2] == b'\x1f\x8b' else kernel
-        assert image.count(bytes.fromhex(manifest['kernel_build_id'])) == 1
-        assert 'etc/liuqin-kernel-ram-test' not in entries, 'RAM-test image must not be released'
-        assert b'no slot-success metadata update' not in originals['init'][1]
-        print('PASS:', filename, 'kernel/DTB identity, CPIO removal/restoration, Build ID and persistent init', flush=True)
+        if filename != 'recovery-ram.img':
+            image = gzip.decompress(kernel) if kernel[:2] == b'\x1f\x8b' else kernel
+            assert image.count(bytes.fromhex(manifest['kernel_build_id'])) == 1
+            assert 'etc/liuqin-kernel-ram-test' not in entries, 'RAM-test image must not be released'
+            assert b'no slot-success metadata update' not in originals['init'][1]
+            print('PASS:', filename, 'kernel/DTB identity, CPIO removal/restoration, Build ID and persistent init', flush=True)
+        else:
+            print('PASS:', filename, 'kernel/DTB identity and CPIO removal/restoration (Route 3 recovery)', flush=True)
     for name in ('../escape', '/absolute', 'ok/../../escape'):
         try:
             p.safe_name(name)
