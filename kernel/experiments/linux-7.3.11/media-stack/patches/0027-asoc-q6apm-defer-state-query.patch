@@ -1,0 +1,62 @@
+From: liuqin Fedora maintainers <liuqin@localhost>
+Subject: [PATCH] ASoC: qcom: q6apm: query DSP readiness only after GPR can reply
+
+Source: Seeker0472/liuqin-nixos 0615-asoc-q6apm-defer-state-query.patch (commit 5acbf6047262),
+adapted on top of our 0005-apm-lifetime.patch (which already provides g_apm_lock).
+Avoids the 5-second timeout in apm_probe(), checks svc.callback before querying,
+validates response payload sizes, and handles GPR_BASIC_RSP_RESULT for GET_SPF_STATE.
+---
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index 5b95922..a2945ad 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -179,7 +179,8 @@ bool q6apm_is_adsp_ready(void)
+ 
+ 	/* Serialize the entire synchronous query with device removal. */
+ 	mutex_lock(&g_apm_lock);
+-	if (g_apm)
++	/* The APR bus publishes the GPR callback after apm_probe() returns. */
++	if (g_apm && READ_ONCE(g_apm->gdev->svc.callback))
+ 		ready = q6apm_get_apm_state(g_apm) > 0;
+ 	mutex_unlock(&g_apm_lock);
+ 
+@@ -925,8 +926,6 @@ static int apm_probe(gpr_device_t *gdev)
+ 
+ 	dev_set_drvdata(dev, apm);
+ 
+-	q6apm_get_apm_state(apm);
+-
+ 	ret = snd_soc_register_component(dev, &q6apm_audio_component, NULL, 0);
+ 	if (ret < 0) {
+ 		dev_err(dev, "failed to register q6apm: %d\n", ret);
+@@ -980,14 +979,27 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ 
+ 	switch (hdr->opcode) {
+ 	case APM_CMD_RSP_GET_SPF_STATE:
+-		apm->result.opcode = hdr->opcode;
+-		apm->result.status = 0;
+-		/* First word of result it state */
++		if (data->payload_size < (int)sizeof(apm->state))
++			return -EINVAL;
++
++		/* The dedicated response contains a single state word. */
+ 		apm->state = result->opcode;
++		apm->result.status = 0;
++		apm->result.opcode = hdr->opcode;
+ 		wake_up(&apm->wait);
+ 		break;
+ 	case GPR_BASIC_RSP_RESULT:
++		if (data->payload_size < (int)sizeof(*result))
++			return -EINVAL;
++
+ 		switch (result->opcode) {
++		case APM_CMD_GET_SPF_STATE:
++			/* A basic result carries no readiness information. */
++			apm->state = 0;
++			apm->result.status = result->status;
++			apm->result.opcode = result->opcode;
++			wake_up(&apm->wait);
++			break;
+ 		case APM_CMD_SHARED_MEM_MAP_REGIONS:
+ 		case APM_CMD_GRAPH_START:
+ 		case APM_CMD_GRAPH_OPEN:

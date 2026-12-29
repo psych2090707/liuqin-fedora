@@ -1,0 +1,35 @@
+# Full media stack + kit/nixos hardening on top of Linux 7.3.11 LTS.
+# Keeps 12-01 kit-fixes (0001-0003) and 12-06 media-stack (0004-0012),
+# plus 12-28 audited upstream refresh additions (0013-0034).
+../../../linux-7.3.7/kit-fixes/patches/0001-adreno-hfi-rmb-and-preboot-clear.patch
+../../../linux-7.3.7/kit-fixes/patches/0002-bluetooth-liuqin-finish-request-before-suspend.patch
+../../../linux-7.3.7/kit-fixes/patches/0003-bluetooth-liuqin-reset-ibs-on-power-off.patch
+../../../linux-7.3.7/media-stack/patches/0004-liuqin-board-quirks-header.patch
+../../../linux-7.3.7/media-stack/patches/0005-media-iris-sm8450-secure-encoder-and-h264-level.patch
+../../../linux-7.3.7/media-stack/patches/0006-camera-front-imx596-gt9764-ife680-flash-cci0.patch
+../../../linux-7.3.7/media-stack/patches/0007-asoc-lpass-macro-vote-order.patch
+../../../linux-7.3.7/media-stack/patches/0008-drm-msm-bound-fault-dump-retry-and-force-off.patch
+../../../linux-7.3.7/media-stack/patches/0009-camss-sm8475-ife680-clocks-and-csid-stop.patch
+../../../linux-7.3.7/media-stack/patches/0010-camcc-sm8475-gdsc-and-hw-clk-ctrl.patch
+../../../linux-7.3.7/media-stack/patches/0011-clk-qcom-gcc-sm8450-drop-camera-axi-bringup-force-on.patch
+../../../linux-7.3.7/media-stack/patches/0012-media-iris-sm8450-drc-last-flag.patch
+0013-soundwire-qcom-use-v17-cpu1-command-fifo.patch
+0014-soundwire-qcom-enumeration-irqs.patch
+0015-drm-msm-dpu-clear-stale-teardown-flush.patch
+0016-drm-msm-dpu-single-flush-bonded-video.patch
+0017-drm-msm-a730-restore-image-bank-modes.patch
+0018-drm-msm-a730-compute-hangcheck-period.patch
+0019-drm-msm-gmu-oob-caller-and-init-fail-log.patch
+0020-arm64-sm8450-cdsp-interconnect.patch
+0021-pinctrl-sm8475-gpio80-phase-flag.patch
+0022-soc-qcom-ice-runtime-link.patch
+0023-net-qrtr-mhi-resume-hello.patch
+0024-pm-dedicated-level-wakeirq.patch
+0025-input-nt36523-free-transfer-buffers.patch
+0026-backlight-ktz8866-propagate-write-errors.patch
+0027-asoc-q6apm-defer-state-query.patch
+0028-phy-snps-retry-repeater-exit.patch
+0029-usb-ucsi-freeze-connector-work.patch
+0030-usb-dwc3-liuqin-hsphy-suspend.patch
+0031-usb-dwc3-liuqin-xhci-power-loss.patch
+0034-arm64-dts-liuqin-reclaim-mpss-mem.patch

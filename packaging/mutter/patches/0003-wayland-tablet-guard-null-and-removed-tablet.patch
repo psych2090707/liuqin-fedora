@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liuqin-fedora-port <liuqin-fedora-port@localhost>
+Date: Mon, 28 Dec 2026 23:36:45 +0800
+Subject: [PATCH 3/4] wayland/tablet: Ignore NULL tablet and clear
+ current_tablet on device removal
+
+Upstream issues/MR:
+- https://gitlab.gnome.org/GNOME/mutter/-/issues/5043
+- https://gitlab.gnome.org/GNOME/mutter/-/issues/5052
+- https://gitlab.gnome.org/GNOME/mutter/-/merge_requests/5322
+
+meta_wayland_tablet_update_sprite() dereferences tablet without a NULL
+check when a CLUTTER_PROXIMITY_OUT arrives without a matching tablet or
+prior proximity-in. Additionally, removing a tablet input device freed
+MetaWaylandTablet while leaving tool->current_tablet dangling.
+
+Return early on NULL tablet in meta_wayland_tablet_update_sprite() and
+clear tool->current_tablet (along with focus/grab/cursor state) before
+removing the tablet from tablet_seat->tablets.
+---
+ src/wayland/meta-wayland-tablet-seat.c | 13 +++++++++++++
+ src/wayland/meta-wayland-tablet-tool.c | 15 +++++++++++++++
+ src/wayland/meta-wayland-tablet-tool.h |  3 +++
+ src/wayland/meta-wayland-tablet.c      |  3 +++
+ 4 files changed, 34 insertions(+)
+
+diff --git a/src/wayland/meta-wayland-tablet-seat.c b/src/wayland/meta-wayland-tablet-seat.c
+index 6464e87..c704fc2 100644
+--- a/src/wayland/meta-wayland-tablet-seat.c
++++ b/src/wayland/meta-wayland-tablet-seat.c
+@@ -227,6 +227,19 @@ static void
+ meta_wayland_tablet_seat_device_removed (MetaWaylandTabletSeat *tablet_seat,
+                                          ClutterInputDevice    *device)
+ {
++  MetaWaylandTablet *tablet;
++
++  tablet = g_hash_table_lookup (tablet_seat->tablets, device);
++  if (tablet)
++    {
++      MetaWaylandTabletTool *tool;
++      GHashTableIter iter;
++
++      g_hash_table_iter_init (&iter, tablet_seat->tools);
++      while (g_hash_table_iter_next (&iter, NULL, (gpointer *) &tool))
++        meta_wayland_tablet_tool_clear_tablet (tool, tablet);
++    }
++
+   g_hash_table_remove (tablet_seat->tablets, device);
+   g_hash_table_remove (tablet_seat->pads, device);
+ }
+diff --git a/src/wayland/meta-wayland-tablet-tool.c b/src/wayland/meta-wayland-tablet-tool.c
+index 1bef4f9..9b252e6 100644
+--- a/src/wayland/meta-wayland-tablet-tool.c
++++ b/src/wayland/meta-wayland-tablet-tool.c
+@@ -1132,6 +1132,21 @@ meta_wayland_tablet_tool_has_current_tablet (MetaWaylandTabletTool *tool,
+   return tool->current_tablet == tablet;
+ }
+ 
++void
++meta_wayland_tablet_tool_clear_tablet (MetaWaylandTabletTool *tool,
++                                       MetaWaylandTablet     *tablet)
++{
++  if (tool->current_tablet != tablet)
++    return;
++
++  meta_wayland_tablet_update_sprite (tool->current_tablet, NULL);
++  tool->current_tablet = NULL;
++  meta_wayland_tablet_tool_set_implicit_grab_surface (tool, NULL);
++  meta_wayland_tablet_tool_set_current_surface (tool, NULL);
++  meta_wayland_tablet_tool_set_focus (tool, NULL, NULL);
++  meta_wayland_tablet_tool_set_cursor_surface (tool, NULL);
++}
++
+ MetaWaylandSurface *
+ meta_wayland_tablet_tool_get_current_surface (MetaWaylandTabletTool *tool)
+ {
+diff --git a/src/wayland/meta-wayland-tablet-tool.h b/src/wayland/meta-wayland-tablet-tool.h
+index d7175e1..ac6b95b 100644
+--- a/src/wayland/meta-wayland-tablet-tool.h
++++ b/src/wayland/meta-wayland-tablet-tool.h
+@@ -59,6 +59,9 @@ gboolean meta_wayland_tablet_tool_can_popup        (MetaWaylandTabletTool *tool,
+ gboolean meta_wayland_tablet_tool_has_current_tablet (MetaWaylandTabletTool *tool,
+                                                       MetaWaylandTablet     *tablet);
+ 
++void     meta_wayland_tablet_tool_clear_tablet       (MetaWaylandTabletTool *tool,
++                                                      MetaWaylandTablet     *tablet);
++
+ MetaWaylandSurface * meta_wayland_tablet_tool_get_current_surface (MetaWaylandTabletTool *tool);
+ 
+ MetaWaylandSurface * meta_wayland_tablet_tool_get_implicit_grab_surface (MetaWaylandTabletTool *tool);
+diff --git a/src/wayland/meta-wayland-tablet.c b/src/wayland/meta-wayland-tablet.c
+index e4c930d..9f956dd 100644
+--- a/src/wayland/meta-wayland-tablet.c
++++ b/src/wayland/meta-wayland-tablet.c
+@@ -139,6 +139,9 @@ meta_wayland_tablet_update_sprite (MetaWaylandTablet  *tablet,
+ {
+   ClutterSprite *sprite = NULL;
+ 
++  if (!tablet)
++    return;
++
+   if (event)
+     {
+       MetaWaylandTabletSeat *tablet_seat = tablet->tablet_seat;

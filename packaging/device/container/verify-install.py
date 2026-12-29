@@ -176,6 +176,8 @@ def verify_audio(root: Path, checks: Checks) -> None:
     for rel in ("conf.d/sm8450/Xiaomi-Pad-6-Pro.conf",
                 "Qualcomm/sm8450/Xiaomi-Pad-6-Pro/HiFi.conf"):
         checks.add(f"audio.ucm2.{rel}", (ucm / rel).is_file(), str(ucm / rel))
+    eq_conf = root / "usr/share/wireplumber/wireplumber.conf.d/50-liuqin-speaker-eq.conf"
+    checks.add("audio.wireplumber.speaker_eq", eq_conf.is_file(), str(eq_conf))
 
 
 def verify_device_support(root: Path, checks: Checks) -> None:
@@ -186,6 +188,10 @@ def verify_device_support(root: Path, checks: Checks) -> None:
         "liuqin-mipps-auth.service", "liuqin-hide-gunyah-node.service",
         "liuqin-power-keyd.service.d/20-liuqin-session-runtime.conf",
         "liuqin-mipps-battery-auth.service",
+        "liuqin-rtc-restore.service",
+        "liuqin-rtc-save.service",
+        "liuqin-rtc-save.timer",
+        "liuqin-backlight-restore.service",
         "bluetooth.service.d/20-liuqin-public-address.conf",
         "NetworkManager.service.d/20-liuqin-wlan-mac.conf",
     ]
@@ -200,10 +206,21 @@ def verify_device_support(root: Path, checks: Checks) -> None:
     execdir = root / "usr/libexec/liuqin"
     for helper in ("liuqin-power-keyd", "liuqin-reboot", "liuqin-power-key-action",
                    "liuqin-mipps-auth", "liuqin-backlight-default",
+                   "liuqin-backlight-restore", "liuqin-rtc-clock",
                    "liuqin-wlan-mac", "liuqin-bt-public-addr", "liuqin-switch"):
         path = execdir / helper
         checks.add(f"device.helper.{helper}", path.is_file() and os.access(path, os.X_OK),
                    f"{path} mode={oct(path.stat().st_mode & 0o777) if path.exists() else 'missing'}")
+    apply_upd = next((p for p in (root / "usr/sbin/liuqin-apply-update",
+                                  root / "usr/bin/liuqin-apply-update") if p.is_file()),
+                     root / "usr/bin/liuqin-apply-update")
+    checks.add("device.sbin.liuqin-apply-update",
+               apply_upd.is_file() and os.access(apply_upd, os.X_OK),
+               str(apply_upd))
+    rtc_preset = root / "usr/lib/systemd/system-preset/90-liuqin-rtc-backlight.preset"
+    checks.add("device.preset.rtc_backlight",
+               rtc_preset.is_file() and "enable liuqin-rtc-restore.service" in rtc_preset.read_text(),
+               str(rtc_preset))
     for binary in ("liuqin-power-keyd", "liuqin-reboot"):
         info = elf_info(execdir / binary)
         checks.add(f"device.binary.{binary}",

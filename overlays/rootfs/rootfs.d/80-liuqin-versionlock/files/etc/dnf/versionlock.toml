@@ -7,7 +7,7 @@ comment = "liuqin built-in SPI stylus mapping patch"
 [[packages.conditions]]
 key = "evr"
 comparator = "="
-value = "2.19.0-2.fc45.liuqin1"
+value = "2.20.1-1.fc45.liuqin1"
 
 [[packages]]
 name = "libwacom-data"
@@ -16,7 +16,25 @@ comment = "liuqin built-in SPI stylus mapping data"
 [[packages.conditions]]
 key = "evr"
 comparator = "="
-value = "2.19.0-2.fc45.liuqin1"
+value = "2.20.1-1.fc45.liuqin1"
+
+[[packages]]
+name = "mutter"
+comment = "liuqin Wayland stylus SIGSEGV fixes (upstream #5344/#5215/#5043/#4957)"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "51.2-1.fc45.liuqin1"
+
+[[packages]]
+name = "mutter-common"
+comment = "liuqin Wayland stylus SIGSEGV fixes (paired common package)"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "51.2-1.fc45.liuqin1"
 
 [[packages]]
 name = "libadwaita"

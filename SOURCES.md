@@ -8,15 +8,15 @@ Release 同时提供系统下载和源码材料。安装系统只需要基础镜
 
 ## 内核
 
-`linux-7.3.7.tar.xz` 是对应的原始完整源码（同时用于桌面内核 `7.3.7-liuqin-upstream2` 与路线 3 Recovery 内核 `7.3.7-liuqin-recovery`）。使用 `kernel/experiments/linux-7.3.7/build.sh` 与 `tools/dual-boot-recovery/kernel/build-recovery-kernel.sh` 重建对应内核。Linux 内核和衍生补丁遵循 GPL-2.0 及各文件标明的许可。
+`linux-7.3.7.tar.xz` 是对应的原始完整源码（同时用于桌面内核 `7.3.7-liuqin-upstream3` 与路线 3 Recovery 内核 `7.3.7-liuqin-recovery`）。使用 `kernel/experiments/linux-7.3.7/build.sh` 与 `tools/dual-boot-recovery/kernel/build-recovery-kernel.sh` 重建对应内核。Linux 内核和衍生补丁遵循 GPL-2.0 及各文件标明的许可。
 
 ## 本地组件
 
-`sources-local.tar.zst` 收录移动栈的原始源码和补丁、设备工程的开源部分、AudioReach topology、BusyBox、AOSP mkbootimg、Rust 依赖、时钟/`libwacom`/`libadwaita`/`libcamera` 补丁构建输入，以及 `kernel-final.config` 与 `kernel-build.json`。各组件保留原有版权和许可证。
+`sources-local.tar.zst` 收录移动栈的原始源码和补丁、设备工程的开源部分、AudioReach topology、BusyBox、AOSP mkbootimg、Rust 依赖、时钟/`libwacom 2.20.1`/`libadwaita`/`libcamera`/`mutter 51.2-1.fc45.liuqin1` 补丁构建输入，以及 `kernel-final.config` 与 `kernel-build.json`。各组件保留原有版权和许可证。
 
 ## Fedora 软件包
 
-本版沿用 `alpha.2` 的 Fedora 基础软件包版本，`libadwaita-1.10.0-2.fc45.src.rpm`、`libcamera` 基线包与其余 610 个 GPL/LGPL 源 RPM 继续由 [alpha.2 源码分卷](https://github.com/psych2090707/liuqin-fedora/releases/tag/v0.1.0-alpha.2) 提供；本版在此基础上新增的 `libcamera` 20 份板级补丁与 `libadwaita` flush 构造器补丁均位于公开仓库及 `sources-local.tar.zst`。
+本版沿用 `alpha.2` 的 Fedora 基础软件包版本并同步升级官方 `gnome-shell-51.2-1.fc45` / `mutter-51.2-1.fc45` / `libwacom-2.20.1-1.fc45`；`libadwaita-1.10.0-2.fc45.src.rpm`、`libcamera` 基线包与其余 610 个 GPL/LGPL 源 RPM 继续由 [alpha.2 源码分卷](https://github.com/psych2090707/liuqin-fedora/releases/tag/v0.1.0-alpha.2) 提供；本版新增的 `mutter-51.2-1.fc45.src.rpm` 与 `libwacom-2.20.1-1.fc45.src.rpm` 补丁及构建配方均位于公开仓库及 `sources-local.tar.zst`（官方 `gnome-shell-51.2-1.fc45.src.rpm` 来自 Fedora 45 Koji）。
 
 ## 许可
 

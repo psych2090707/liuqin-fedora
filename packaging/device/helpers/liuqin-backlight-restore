@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Restore the last valid systemd-backlight sample for ktz8866-backlight before
+# the display manager starts, with a 5% boot floor and hardware readback check.
+# Reference: Seeker0472/liuqin-nixos commit 82f5d1871bf2.
+set -euo pipefail
+
+root=/sys/class/backlight
+device=ktz8866-backlight
+restore_from=/var/lib/systemd/backlight
+level=1500
+max=2047
+
+while [ "$#" -gt 0 ]; do
+	case $1 in
+		--restore-from|--root|--device|--level|--max)
+			if [ "$#" -lt 2 ]; then
+				echo "usage: liuqin-backlight-restore [--restore-from DIR] [--root DIR] [--device NAME] [--level N] [--max N]" >&2
+				exit 2
+			fi
+			case $1 in
+				--restore-from) restore_from=$2 ;;
+				--root) root=$2 ;;
+				--device) device=$2 ;;
+				--level) level=$2 ;;
+				--max) max=$2 ;;
+			esac
+			shift 2
+			;;
+		*)
+			echo "usage: liuqin-backlight-restore [--restore-from DIR] [--root DIR] [--device NAME] [--level N] [--max N]" >&2
+			exit 2
+			;;
+	esac
+done
+
+backlight="$root/$device"
+[ -d "$backlight" ] || exit 0
+[ "$(cat "$backlight/max_brightness")" = "$max" ] || exit 0
+
+valid_level() {
+	[[ "$1" =~ ^[1-9][0-9]{0,3}$ ]] && (( $1 <= max ))
+}
+
+if [ -n "$restore_from" ] && [ -d "$restore_from" ]; then
+	best_file=""
+	best_mtime=0
+	shopt -s nullglob
+	for file in "$restore_from"/*:backlight:"$device" "$restore_from"/backlight:"$device"; do
+		[ -r "$file" ] || continue
+		saved=$(tr -d '[:space:]' < "$file") || continue
+		valid_level "$saved" || continue
+		mtime=$(stat -c '%Y' "$file" 2>/dev/null || echo 0)
+		if [ -z "$best_file" ] || (( mtime >= best_mtime )); then
+			best_file=$file
+			best_mtime=$mtime
+		fi
+	done
+	shopt -u nullglob
+	if [ -n "$best_file" ]; then
+		saved=$(tr -d '[:space:]' < "$best_file")
+		minimum=$(( (max + 19) / 20 ))
+		level=$(( saved < minimum ? minimum : saved ))
+	fi
+fi
+
+echo "$level" > "$backlight/brightness"
+echo 0 > "$backlight/bl_power"
+[ "$(cat "$backlight/actual_brightness")" = "$level" ]

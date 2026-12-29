@@ -1,0 +1,55 @@
+From: liuqin Fedora maintainers <liuqin@localhost>
+Subject: [PATCH] backlight: ktz8866: propagate write errors and enable after programming brightness
+
+Source: Seeker0472/liuqin-nixos commit d19188ffc013.
+---
+diff --git a/drivers/video/backlight/ktz8866.c b/drivers/video/backlight/ktz8866.c
+index 53c1301..c1ea3be 100644
+--- a/drivers/video/backlight/ktz8866.c
++++ b/drivers/video/backlight/ktz8866.c
+@@ -46,7 +46,6 @@
+ struct ktz8866 {
+ 	struct i2c_client *client;
+ 	struct regmap *regmap;
+-	bool led_on;
+ 	struct gpio_desc *enable_gpio;
+ };
+ 
+@@ -72,18 +71,29 @@ static int ktz8866_backlight_update_status(struct backlight_device *backlight_de
+ {
+ 	struct ktz8866 *ktz = bl_get_data(backlight_dev);
+ 	unsigned int brightness = backlight_get_brightness(backlight_dev);
++	int ret;
+ 
+-	if (!ktz->led_on && brightness > 0) {
+-		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, BL_EN_BIT);
+-		ktz->led_on = true;
+-	} else if (brightness == 0) {
+-		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, 0);
+-		ktz->led_on = false;
++	/* Blank before programming zero. Never light a stale brightness. */
++	if (!brightness) {
++		ret = ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, 0);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	/* Set brightness */
+-	ktz8866_write(ktz, BL_BRT_LSB, brightness & 0x7);
+-	ktz8866_write(ktz, BL_BRT_MSB, (brightness >> 3) & 0xFF);
++	ret = ktz8866_write(ktz, BL_BRT_LSB, brightness & 0x7);
++	if (ret)
++		return ret;
++
++	ret = ktz8866_write(ktz, BL_BRT_MSB, (brightness >> 3) & 0xFF);
++	if (ret)
++		return ret;
++
++	if (brightness) {
++		ret = ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, BL_EN_BIT);
++		if (ret)
++			return ret;
++	}
+ 
+ 	return 0;
+ }

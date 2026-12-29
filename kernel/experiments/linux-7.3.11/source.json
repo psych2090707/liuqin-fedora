@@ -1,0 +1,9 @@
+{
+  "target_version": "7.3.11",
+  "target_url": "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.11.tar.xz",
+  "target_sha256": "8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e",
+  "signature_url": "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.11.tar.sign",
+  "signature_fingerprint": "647F28654894E3BD457199BE38DBBDC86092693E",
+  "local_baseline_gnu_build_id": "51b1e7647c58b1912f4566f39ccb15d3ff6233ec",
+  "default_build_changed": false
+}

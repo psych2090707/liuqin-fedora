@@ -1,0 +1,302 @@
+From: liuqin Fedora maintainers <liuqin@localhost>
+Subject: [PATCH] usb: typec: defer connector and orientation work over suspend
+
+Source: Seeker0472/liuqin-nixos 0725-usb-ucsi-freeze-connector-work.patch
+(commits bb5b62eaaadc & e979b460c0f9), adapted to preserve our battmgr
+sleep-defer (0016/0027) and devm teardown.
+---
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index a47784b..d762647 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -2049,7 +2049,7 @@ static void qcom_battmgr_cc_switch_get(struct qcom_battmgr *battmgr)
+ 	device_for_each_child_node_scoped(battmgr->dev, child) {
+ 		struct typec_switch *sw = fwnode_typec_switch_get(child);
+ 
+-		if (IS_ERR(sw))
++		if (IS_ERR_OR_NULL(sw))
+ 			continue;
+ 		battmgr->cc_switch = sw;
+ 		if (devm_add_action_or_reset(battmgr->dev,
+@@ -2072,10 +2072,11 @@ static void qcom_battmgr_cc_orientation_work(struct work_struct *work)
+ {
+ 	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr,
+ 						    cc_orientation_work);
++	enum typec_orientation orientation;
+ 	unsigned int value = 0, last = ~0u;
+ 	int ret;
+ 
+-	if (!battmgr->service_up)
++	if (!READ_ONCE(battmgr->service_up))
+ 		return;
+ 
+ 	if (!battmgr->cc_switch) {
+@@ -2091,6 +2092,8 @@ static void qcom_battmgr_cc_orientation_work(struct work_struct *work)
+ 	 * event arrives.
+ 	 */
+ 	for (int i = 0; i < 20; i++) {
++		if (!READ_ONCE(battmgr->service_up))
++			return;
+ 		mutex_lock(&battmgr->lock);
+ 		ret = qcom_battmgr_xm_get_value_locked(battmgr, XM_CC_ORIENTATION,
+ 						       &value);
+@@ -2106,24 +2109,39 @@ static void qcom_battmgr_cc_orientation_work(struct work_struct *work)
+ 		msleep(250);
+ 	}
+ 
+-	if (value == battmgr->cc_orientation)
+-		return;
+-	battmgr->cc_orientation = value;
+-	dev_info(battmgr->dev, "Type-C CC orientation %u\n", value);
+-
+ 	/* Charger service convention: 1 = CC1 (normal), 2 = CC2 (reverse). */
+ 	if (value == 1)
+-		typec_switch_set(battmgr->cc_switch, TYPEC_ORIENTATION_NORMAL);
++		orientation = TYPEC_ORIENTATION_NORMAL;
+ 	else if (value == 2)
+-		typec_switch_set(battmgr->cc_switch, TYPEC_ORIENTATION_REVERSE);
++		orientation = TYPEC_ORIENTATION_REVERSE;
++	else {
++		battmgr->cc_orientation = 0;
++		return;
++	}
++
++	/*
++	 * QMP and FSA4480 can fail independently, and UCSI can also change
++	 * their state. Forward repeated orientations and only update the
++	 * logged state when the switch succeeds.
++	 */
++	ret = typec_switch_set(battmgr->cc_switch, orientation);
++	if (ret) {
++		dev_warn_ratelimited(battmgr->dev, "CC%u switch failed: %d\n", value, ret);
++		return;
++	}
++
++	if (value != battmgr->cc_orientation)
++		dev_info(battmgr->dev, "Type-C CC orientation %u\n", value);
++	battmgr->cc_orientation = value;
+ }
+ #endif
+ 
+ static void qcom_battmgr_schedule_cc_orientation(struct qcom_battmgr *battmgr)
+ {
+ #if IS_ENABLED(CONFIG_TYPEC)
++	/* The charger also drives the FSA4480, independently of UCSI. */
+ 	if (battmgr->variant == QCOM_BATTMGR_SM8475)
+-		schedule_work(&battmgr->cc_orientation_work);
++		queue_work(system_freezable_wq, &battmgr->cc_orientation_work);
+ #endif
+ }
+ 
+diff --git a/drivers/usb/typec/mux/fsa4480.c b/drivers/usb/typec/mux/fsa4480.c
+index e05ab3c..a5e6d14 100644
+--- a/drivers/usb/typec/mux/fsa4480.c
++++ b/drivers/usb/typec/mux/fsa4480.c
+@@ -66,6 +66,7 @@ struct fsa4480 {
+ 
+ 	u8 cur_enable;
+ 	bool swap_sbu_lanes;
++	bool dirty;
+ };
+ 
+ static const struct regmap_config fsa4480_regmap_config = {
+@@ -76,23 +77,25 @@ static const struct regmap_config fsa4480_regmap_config = {
+ 	.disable_locking = true,
+ };
+ 
+-static int fsa4480_set(struct fsa4480 *fsa)
++static int fsa4480_set(struct fsa4480 *fsa, enum typec_orientation orientation,
++		       unsigned long mode, unsigned int svid)
+ {
+-	bool reverse = (fsa->orientation == TYPEC_ORIENTATION_REVERSE);
++	bool reverse = (orientation == TYPEC_ORIENTATION_REVERSE);
+ 	u8 enable = FSA4480_ENABLE_DEVICE;
+ 	u8 sel = 0;
++	int ret;
+ 
+ 	if (fsa->swap_sbu_lanes)
+ 		reverse = !reverse;
+ 
+ 	/* USB Mode */
+-	if (fsa->mode < TYPEC_STATE_MODAL ||
+-	    (!fsa->svid && (fsa->mode == TYPEC_MODE_USB2 ||
+-			    fsa->mode == TYPEC_MODE_USB3))) {
++	if (mode < TYPEC_STATE_MODAL ||
++	    (!svid && (mode == TYPEC_MODE_USB2 ||
++			    mode == TYPEC_MODE_USB3))) {
+ 		enable |= FSA4480_ENABLE_USB;
+ 		sel = FSA4480_SEL_USB;
+-	} else if (fsa->svid) {
+-		switch (fsa->mode) {
++	} else if (svid) {
++		switch (mode) {
+ 		case TYPEC_DP_STATE_C:
+ 		case TYPEC_DP_STATE_D:
+ 		case TYPEC_DP_STATE_E:
+@@ -106,37 +109,56 @@ static int fsa4480_set(struct fsa4480 *fsa)
+ 		default:
+ 			return -EOPNOTSUPP;
+ 		}
+-	} else if (fsa->mode == TYPEC_MODE_AUDIO) {
++	} else if (mode == TYPEC_MODE_AUDIO) {
+ 		/* Audio Accessory Mode, setup to auto Jack Detection */
+ 		enable |= FSA4480_ENABLE_USB | FSA4480_ENABLE_AGND;
+ 	} else
+ 		return -EOPNOTSUPP;
+ 
+-	if (fsa->cur_enable & FSA4480_ENABLE_SBU) {
+-		/* Disable SBU output while re-configuring the switch */
+-		regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE,
+-			     fsa->cur_enable & ~FSA4480_ENABLE_SBU);
++	/* A failed write may have reached the device before the bus error. */
++	if (fsa->dirty || (fsa->cur_enable & FSA4480_ENABLE_SBU)) {
++		ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE,
++				   fsa->cur_enable & ~FSA4480_ENABLE_SBU);
++		if (ret)
++			goto err;
+ 
+ 		/* 35us to allow the SBU switch to turn off */
+ 		usleep_range(35, 1000);
+ 	}
+ 
+-	regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, sel);
+-	regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, enable);
++	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, sel);
++	if (ret)
++		goto err;
++
++	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, enable);
++	if (ret)
++		goto err;
+ 
+ 	/* Start AUDIO JACK DETECTION to setup MIC, AGND & Sense muxes */
+-	if (enable & FSA4480_ENABLE_AGND)
+-		regmap_write(fsa->regmap, FSA4480_FUNCTION_ENABLE,
+-			     FSA4480_ENABLE_AUTO_JACK_DETECT);
++	if (enable & FSA4480_ENABLE_AGND) {
++		ret = regmap_write(fsa->regmap, FSA4480_FUNCTION_ENABLE,
++				   FSA4480_ENABLE_AUTO_JACK_DETECT);
++		if (ret)
++			goto err;
++	}
+ 
+ 	if (enable & FSA4480_ENABLE_SBU) {
+ 		/* 15us to allow the SBU switch to turn on again */
+ 		usleep_range(15, 1000);
+ 	}
+ 
++	fsa->orientation = orientation;
++	fsa->mode = mode;
++	fsa->svid = svid;
+ 	fsa->cur_enable = enable;
++	fsa->dirty = false;
+ 
+ 	return 0;
++
++err:
++	fsa->dirty = true;
++	/* The Type-C core ignores -EOPNOTSUPP for unsupported modes. */
++	return ret == -EOPNOTSUPP ? -EIO : ret;
+ }
+ 
+ static int fsa4480_switch_set(struct typec_switch_dev *sw,
+@@ -147,11 +169,8 @@ static int fsa4480_switch_set(struct typec_switch_dev *sw,
+ 
+ 	mutex_lock(&fsa->lock);
+ 
+-	if (fsa->orientation != orientation) {
+-		fsa->orientation = orientation;
+-
+-		ret = fsa4480_set(fsa);
+-	}
++	if (fsa->dirty || fsa->orientation != orientation)
++		ret = fsa4480_set(fsa, orientation, fsa->mode, fsa->svid);
+ 
+ 	mutex_unlock(&fsa->lock);
+ 
+@@ -161,20 +180,13 @@ static int fsa4480_switch_set(struct typec_switch_dev *sw,
+ static int fsa4480_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
+ {
+ 	struct fsa4480 *fsa = typec_mux_get_drvdata(mux);
++	unsigned int svid = state->alt ? state->alt->svid : 0;
+ 	int ret = 0;
+ 
+ 	mutex_lock(&fsa->lock);
+ 
+-	if (fsa->mode != state->mode) {
+-		fsa->mode = state->mode;
+-
+-		if (state->alt)
+-			fsa->svid = state->alt->svid;
+-		else
+-			fsa->svid = 0; // No SVID
+-
+-		ret = fsa4480_set(fsa);
+-	}
++	if (fsa->dirty || fsa->mode != state->mode || fsa->svid != svid)
++		ret = fsa4480_set(fsa, fsa->orientation, state->mode, svid);
+ 
+ 	mutex_unlock(&fsa->lock);
+ 
+diff --git a/drivers/usb/typec/ucsi/ucsi.c b/drivers/usb/typec/ucsi/ucsi.c
+index adab85a..01a90f7 100644
+--- a/drivers/usb/typec/ucsi/ucsi.c
++++ b/drivers/usb/typec/ucsi/ucsi.c
+@@ -1492,7 +1492,13 @@ static void ucsi_handle_connector_change(struct work_struct *work)
+ 			complete(&con->complete);
+ 	}
+ 
+-	if (change & UCSI_CONSTAT_CONNECT_CHANGE) {
++	/*
++	 * The PPM may coalesce an attach with later PD changes while the
++	 * worker is frozen. Reconcile the partner with the current status
++	 * even if the connection change bit is no longer set.
++	 */
++	if ((change & UCSI_CONSTAT_CONNECT_CHANGE) ||
++	    !!con->partner != UCSI_CONSTAT(con, CONNECTED)) {
+ 		typec_set_pwr_role(con->port, role);
+ 		ucsi_port_psy_changed(con);
+ 		ucsi_partner_change(con);
+@@ -1576,8 +1582,9 @@ void ucsi_connector_change(struct ucsi *ucsi, u8 num)
+ 
+ 	con = &ucsi->connector[num - 1];
+ 
++	/* Muxes may sit on suspended buses. Keep command completions live. */
+ 	if (!test_and_set_bit(EVENT_PENDING, &ucsi->flags))
+-		schedule_work(&con->work);
++		queue_work(system_freezable_wq, &con->work);
+ }
+ EXPORT_SYMBOL_GPL(ucsi_connector_change);
+ 
+@@ -1857,15 +1864,11 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
+ 	enum typec_accessory *accessory = cap->accessory;
+ 	enum usb_role u_role = USB_ROLE_NONE;
+ 	u64 command;
+-	char *name;
+ 	int ret;
+ 
+-	name = kasprintf(GFP_KERNEL, "%s-con%d", dev_name(ucsi->dev), con->num);
+-	if (!name)
+-		return -ENOMEM;
+-
+-	con->wq = create_singlethread_workqueue(name);
+-	kfree(name);
++	/* A delayed connection check can also reconfigure the mux. */
++	con->wq = alloc_ordered_workqueue("%s-con%d", WQ_FREEZABLE | WQ_MEM_RECLAIM,
++					  dev_name(ucsi->dev), con->num);
+ 	if (!con->wq)
+ 		return -ENOMEM;
+ 
+@@ -2242,8 +2245,10 @@ int ucsi_suspend(struct ucsi *ucsi)
+ 	if (!ucsi->connector)
+ 		return 0;
+ 
+-	for (i = 0; i < ucsi->cap.num_connectors; i++)
+-		cancel_work_sync(&ucsi->connector[i].work);
++	for (i = 0; i < ucsi->cap.num_connectors; i++) {
++		if (cancel_work_sync(&ucsi->connector[i].work))
++			clear_bit(EVENT_PENDING, &ucsi->flags);
++	}
+ 
+ 	return 0;
+ }

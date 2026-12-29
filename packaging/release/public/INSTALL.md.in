@@ -1,11 +1,12 @@
 # 安装 liuqin Fedora Remix（单系统 / 双系统）
 
-适用于**已解锁 Bootloader 的小米平板 6 Pro（`liuqin`）**。本版（`v0.2.0-beta.1`）通过同一入口 `liuqin-install.py` 同时提供：
+适用于**已解锁 Bootloader 的小米平板 6 Pro（`liuqin`）**。本版（`v0.3.0`）通过同一入口 `liuqin-install.py` 同时提供：
 
 - **方案 A · Linux 单系统（`--layout linux-only`）**：清空 Android `userdata`，全盘安装 Fedora 45。
-- **方案 B · 路线 3 脱电脑双系统（`--layout dual-boot`）**：保留 HyperOS（免 Root）+ 并存 Fedora 45，在 `recovery_a` 刷入固定原生触控 Recovery（LVGL 中文界面 + 华星/天马触控 + 实体键兜底），`recovery_b` 留原厂 Recovery、`boot_b` 留 Fedora 应急副本；可在平板上直接脱离电脑与键盘套往返切换系统。
+- **方案 B · 路线 3 脱电脑双系统（`--layout dual-boot`）**：保留 HyperOS（免 Root）+ 并存 Fedora 45，在 `recovery_a` 刷入固定原生触控 Recovery（LVGL 中文界面 + 华星/天马自动切换触控 + 实体键兜底），`recovery_b` 留原厂 Recovery、`boot_b` 留 Fedora 应急副本；可在平板上直接脱离电脑与键盘套往返切换系统。
+- **方案 C · 已刷 `v0.2.0-beta.1` 用户的无损增量更新（`liuqin-public-update/1`）**：不改分区表、不清 `userdata`、不动 `/home` 与密码，支持电脑端 Fastboot+RAM 与平板机内 `liuqin-apply-update` 两条路径升级至 `v0.3.0`。
 
-> **验收边界说明**：路线 3 双系统布局、原生触控 Recovery 双向切换以及 7.3.7 相机/音视频/音频全栈已在维护者本机（512 GB 华星屏 + `OS3.0.7.0.VMYCNXM`）实机验收；但**公共 `liuqin-install.py` 自动化流水线的从零首次安装、Windows USB 网络与恢复流程仍仅完成离线测试与模拟 Fastboot 演练**，尚未在第二台原厂平板上独立跑完。
+> **验收边界说明**：多位社区用户已使用公共安装器在原厂小米平板 6 Pro 上实刷过 `v0.2.0-beta.1`；维护者本机（512 GB 华星屏 + `OS3.0.7.0.VMYCNXM`）已实机验收 `v0.3.0` 全部组件（`7.3.7-liuqin-upstream3`、`firewalld strict`、RTC 离线走时恢复、背光恢复、音频 EQ、`mutter`/`gnome-shell 51.2`、`libwacom 2.20.1` 与新版触控 Recovery）；天马屏实机触控与 `v0.3.0` 增量更新包在旧机上的首轮端到端实刷仍待社区反馈确认。
 
 ## 开始前
 
@@ -86,10 +87,35 @@ python3 liuqin-install.py install --bundle prepared --layout dual-boot --android
 
 ---
 
+## 方案 C：已刷机用户的无损增量更新（单系统 / 双系统通用）
+
+本版同步提供轻量增量更新包 `liuqin-update-v0.3.0-base.tar.gz`（解压得到 `update-base/`），**不会修改分区表、不会清空 HyperOS `userdata`、不会触碰 Fedora `/home` 或账户密码**，并自动保留旧内核模块与回退槽。已刷机用户复用首次安装时的本地 `firmware/` 目录即可（无需重新设密码）：
+
+```sh
+# 0. 解压增量更新包（校验见 Release SHA256SUMS）
+tar -xzf liuqin-update-v0.3.0-base.tar.gz
+
+# 1. 本地还原增量更新包（双系统若同时更新触控 Recovery，额外传 --stock-rom 或 --recovery-dtbo）
+python3 liuqin-install.py prepare-update --base update-base --firmware firmware --out prepared-update
+
+# 2A. 电脑端 Fastboot 无损更新（适合天马屏触控或桌面异常时；先 --dry-run 再 --yes-write-device）
+python3 liuqin-install.py update --bundle prepared-update \
+  --serial SERIAL --backup backup-update-SERIAL --dry-run
+python3 liuqin-install.py update --bundle prepared-update \
+  --serial SERIAL --backup backup-update-SERIAL --yes-write-device
+
+# 2B. 平板 Fedora 机内原地更新（可正常进终端时；支持 --rollback 一键回退）
+#     若旧系统尚未装 liuqin-apply-update，可先从仓库 tools/liuqin-apply-update 拷入直接用 python3 运行
+sudo liuqin-apply-update --bundle /path/to/prepared-update --dry-run
+sudo liuqin-apply-update --bundle /path/to/prepared-update --apply
+```
+
+---
+
 ## 安装后与常见问题
 
 - 使用 **`user`** 和 `prepare` 阶段设置的密码登录 Fedora。root 密码登录和 SSH 默认关闭，sudo 使用你的用户密码。
-- 镜像已通过 `/etc/dnf/versionlock.toml` 锁定本机定制包（`libadwaita`、`libwacom*`、`libcamera*`），常规 `dnf upgrade` 不会覆盖它们；解锁升级前请核对上游是否已合入等效修复。
+- 镜像已通过 `/etc/dnf/versionlock.toml` 锁定本机定制包（`libadwaita`、`libwacom*`、`libcamera*`、`mutter*`），常规 `dnf upgrade` 不会覆盖它们；解锁升级前请核对上游是否已合入等效修复。
 - `prepared/` 含本机固件、个人密码散列及（双系统时）原厂 `dtbo`/`boot`，**只留本机自用，不要上传或分享**。
 - 分区表无法识别或校验失败时立即停止，保留日志、`backup-SERIAL/` 和 `liuqin-install-report.json`；可用同一设备的 `--restore-partition-table backup-SERIAL` 恢复原厂 GPT。
 - 单独回退 `boot_a`/`boot_b` 镜像**不等于完整系统回滚**（不会恢复根文件系统、已装软件包或个人数据），维护与更新前仍请保留独立数据备份。

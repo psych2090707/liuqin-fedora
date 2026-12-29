@@ -353,6 +353,39 @@ def load_stock_dual_inputs(stock_rom=None, recovery_dtbo=None, android_boot=None
     return dtbo_bytes, boot_bytes
 
 
+def load_stock_dtbo(stock_rom=None, recovery_dtbo=None):
+    """Load stock dtbo.img alone (for incremental Recovery updates without re-provisioning Android)."""
+    if recovery_dtbo is not None:
+        return Path(recovery_dtbo).expanduser().resolve().read_bytes()
+    if stock_rom is None:
+        raise ValueError('updating recovery_a requires --stock-rom or --recovery-dtbo')
+    src = Path(stock_rom).expanduser().resolve()
+    dtbo_bytes = None
+    if src.is_dir():
+        for cand in (src / 'images/dtbo.img', src / 'dtbo.img'):
+            if cand.is_file():
+                dtbo_bytes = cand.read_bytes()
+                break
+        if dtbo_bytes is None:
+            for sub in sorted(src.iterdir()):
+                if sub.is_dir() and (sub / 'images/dtbo.img').is_file():
+                    dtbo_bytes = (sub / 'images/dtbo.img').read_bytes()
+                    break
+    elif src.is_file():
+        with tarfile.open(src, 'r:*') as tf:
+            for member in tf:
+                if not member.isfile():
+                    continue
+                if PurePosixPath(member.name).name == 'dtbo.img' and PurePosixPath(member.name).parent.name == 'images':
+                    dtbo_bytes = tf.extractfile(member).read()
+                    break
+    else:
+        raise ValueError('--stock-rom path not found: ' + str(src))
+    if dtbo_bytes is None:
+        raise ValueError('dtbo.img not found in --stock-rom: ' + str(src))
+    return dtbo_bytes
+
+
 def read_cpio(compressed):
     with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
         data = stream.read(512 * 1024 * 1024 + 1)
@@ -718,6 +751,332 @@ def prepare(args):
         print('PRIVATE local install bundle prepared. Do not upload this directory or share it.')
 
 
+FORBIDDEN_OVERLAY_EXACT = frozenset({
+    'home', 'etc/shadow', 'etc/shadow-', 'etc/gshadow', 'etc/gshadow-',
+    'etc/passwd', 'etc/passwd-', 'etc/group', 'etc/group-', 'etc/fstab',
+    'etc/machine-id', 'etc/liuqin-slpi-disabled',
+    'var/lib/liuqin-private', 'var/lib/liuqin-sensors',
+})
+FORBIDDEN_OVERLAY_PREFIXES = (
+    'home/', 'var/lib/liuqin-private/', 'var/lib/liuqin-sensors/',
+)
+
+
+def _strip_boot_ramdisk(src_path, filename, catalog):
+    data = Path(src_path).read_bytes()
+    _, _, ramdisk, _ = boot_parts(data)
+    if replace_ramdisk(data, ramdisk) != data:
+        raise ValueError('Android header identity roundtrip failed: ' + filename)
+    entries = read_cpio(ramdisk)
+    removed = []
+    for name, (fields, payload) in list(entries.items()):
+        recipe = catalog.get(digest(payload)) if stat.S_ISREG(fields[1]) else None
+        if recipe:
+            removed.append(dict(recipe, name=name, fields=fields, sha256=digest(payload)))
+            del entries[name]
+    if not removed:
+        raise ValueError('expected vendor firmware in private ramdisk: ' + filename)
+    return replace_ramdisk(data, write_cpio(entries)), removed
+
+
+def validate_modules_archive(path, kernel_release):
+    if not kernel_release or '/' in kernel_release or '..' in kernel_release:
+        raise ValueError('invalid kernel_release for modules archive: ' + str(kernel_release))
+    allowed_parents = {'usr', 'usr/lib', 'usr/lib/modules', f'usr/lib/modules/{kernel_release}'}
+    prefix = f'usr/lib/modules/{kernel_release}/'
+    file_count = 0
+    with tarfile.open(path, 'r:*') as tf:
+        for member in tf:
+            name = safe_name(member.name)
+            if not name:
+                continue
+            if name in allowed_parents:
+                if not member.isdir():
+                    raise ValueError('expected directory in modules archive: ' + name)
+                continue
+            if not name.startswith(prefix):
+                raise ValueError('modules archive escapes usr/lib/modules/' + kernel_release + ': ' + name)
+            if member.isreg() or member.issym():
+                file_count += 1
+    if file_count == 0:
+        raise ValueError('modules archive contains no files under ' + prefix)
+    return file_count
+
+
+def validate_overlay_archive(path):
+    file_count = 0
+    with tarfile.open(path, 'r:*') as tf:
+        for member in tf:
+            name = safe_name(member.name)
+            if not name:
+                continue
+            if name in FORBIDDEN_OVERLAY_EXACT or name.startswith(FORBIDDEN_OVERLAY_PREFIXES):
+                raise ValueError('incremental overlay must not modify protected user/device path: ' + name)
+            if member.isreg() or member.issym():
+                file_count += 1
+    if file_count == 0:
+        raise ValueError('overlay archive contains no files')
+    return file_count
+
+
+RPM_MAGIC = b'\xed\xab\xee\xdb'
+
+
+def validate_rpm_updates_archive(path):
+    names = []
+    with tarfile.open(path, 'r:*') as tf:
+        for member in tf:
+            name = safe_name(member.name)
+            if not name:
+                continue
+            if member.isdir():
+                if name != 'rpms':
+                    raise ValueError('unexpected directory in rpm-updates archive: ' + name)
+                continue
+            if not member.isreg():
+                raise ValueError('rpm-updates archive must contain only regular .rpm files: ' + name)
+            parts = name.split('/')
+            if len(parts) > 2 or (len(parts) == 2 and parts[0] != 'rpms'):
+                raise ValueError('unexpected path in rpm-updates archive: ' + name)
+            base = parts[-1]
+            if not base.endswith('.rpm'):
+                raise ValueError('non-RPM file in rpm-updates archive: ' + name)
+            if base.lower().startswith('liuqin-firmware'):
+                raise ValueError('public incremental rpm-updates must never contain liuqin-firmware: ' + base)
+            fh = tf.extractfile(member)
+            magic = fh.read(4) if fh is not None else b''
+            if magic != RPM_MAGIC:
+                raise ValueError('invalid RPM header magic in rpm-updates archive: ' + name)
+            names.append(base)
+    if not names:
+        raise ValueError('rpm-updates archive contains no .rpm packages')
+    return sorted(names)
+
+
+def pack_rpm_dir(rpm_dir, out_archive):
+    rpms = sorted(p for p in rpm_dir.iterdir() if p.is_file() and p.name.endswith('.rpm'))
+    if not rpms:
+        raise ValueError('no .rpm files found in ' + str(rpm_dir))
+    with gzip.GzipFile(out_archive, 'wb', compresslevel=6, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode='w') as tf:
+            for rpm in rpms:
+                ti = tarfile.TarInfo(f'rpms/{rpm.name}')
+                data = rpm.read_bytes()
+                ti.size = len(data)
+                ti.mode = 0o644
+                ti.mtime = 0
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = 'root'
+                ti.gname = 'root'
+                tf.addfile(ti, io.BytesIO(data))
+
+
+def export_update(args):
+    import re as _re
+    if not _re.fullmatch(r'[A-Za-z0-9._-]+', args.update_id):
+        raise ValueError('invalid --update-id: ' + args.update_id)
+    has_boot = args.boot is not None
+    has_installer = args.installer is not None
+    has_recovery = args.recovery_ram is not None
+    has_modules = args.modules is not None
+    has_overlay = args.overlay is not None
+    has_rpms = args.rpms is not None
+    if not any((has_boot, has_recovery, has_overlay, has_rpms)):
+        raise ValueError('export-update needs at least one of --boot, --recovery-ram, --overlay or --rpms')
+    if has_boot and not has_modules:
+        raise ValueError('export-update with --boot requires paired --modules (kernel-modules.tar.gz)')
+    if (has_boot or has_modules) and (not args.kernel_release or not args.kernel_build_id):
+        raise ValueError('export-update with --boot/--modules requires --kernel-release and --kernel-build-id')
+
+    catalog = None
+    if has_boot or has_installer or has_recovery:
+        if not args.firmware or not args.firmware_manifest:
+            raise ValueError('export-update with boot/installer/recovery requires --firmware and --firmware-manifest')
+        catalog = firmware_catalog(args.firmware, args.firmware_manifest)
+
+    new_directory(args.out)
+    components = {}
+    ramdisk_restore = {}
+    files = {}
+    rpm_packages = []
+
+    for comp_key, filename, src_path in (
+        ('boot', 'boot.img', args.boot),
+        ('installer', 'installer.img', args.installer),
+        ('recovery_ram', 'recovery-ram.img', args.recovery_ram),
+    ):
+        if src_path is None:
+            continue
+        stripped, removed = _strip_boot_ramdisk(src_path.expanduser().resolve(strict=True), filename, catalog)
+        template = filename.replace('.img', '.base.img')
+        (args.out / template).write_bytes(stripped)
+        components[comp_key] = template
+        ramdisk_restore[filename] = removed
+        files[template] = file_digest(args.out / template)
+
+    if has_modules:
+        src_mod = args.modules.expanduser().resolve(strict=True)
+        validate_modules_archive(src_mod, args.kernel_release)
+        dst_mod = args.out / 'kernel-modules.tar.gz'
+        shutil.copyfile(src_mod, dst_mod)
+        components['kernel_modules'] = dst_mod.name
+        files[dst_mod.name] = file_digest(dst_mod)
+
+    if has_overlay:
+        src_ovl = args.overlay.expanduser().resolve(strict=True)
+        validate_overlay_archive(src_ovl)
+        dst_ovl = args.out / 'rootfs-overlay.tar.gz'
+        shutil.copyfile(src_ovl, dst_ovl)
+        components['rootfs_overlay'] = dst_ovl.name
+        files[dst_ovl.name] = file_digest(dst_ovl)
+
+    if has_rpms:
+        src_rpms = args.rpms.expanduser().resolve(strict=True)
+        dst_rpms = args.out / 'rpm-updates.tar.gz'
+        if src_rpms.is_dir():
+            pack_rpm_dir(src_rpms, dst_rpms)
+        else:
+            shutil.copyfile(src_rpms, dst_rpms)
+        rpm_packages = validate_rpm_updates_archive(dst_rpms)
+        components['rpm_updates'] = dst_rpms.name
+        files[dst_rpms.name] = file_digest(dst_rpms)
+
+    manifest = {
+        'format': 'liuqin-public-update/1',
+        'device': 'liuqin',
+        'release': '45',
+        'update_id': args.update_id,
+        'min_base_release': args.min_base_release,
+        'summary': args.summary,
+        'kernel_release': args.kernel_release,
+        'kernel_build_id': args.kernel_build_id,
+        'requires_local_preparation': bool(ramdisk_restore),
+        'supports_layouts': ['linux-only', 'dual-boot'],
+        'firmware_source': {
+            'repository': 'https://github.com/yzddmr6/xiaomipad-6pro-mainline',
+            'commit': 'f5a535f5c1c980f042b58cb77467ff8f02a5518e',
+            'subdirectory': 'device/firmware/usr/lib/firmware',
+        },
+        'components': components,
+        'rpm_packages': rpm_packages,
+        'ramdisk_restore': ramdisk_restore,
+        'files': files,
+    }
+    (args.out / 'update.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
+    write_checksums(args.out)
+    print(f'Exported public incremental update {args.update_id}; vendor payloads stripped')
+
+
+def load_verified_update(base):
+    manifest = json.loads((base / 'update.json').read_text())
+    if manifest.get('format') != 'liuqin-public-update/1' or manifest.get('device') != 'liuqin':
+        raise ValueError('unsupported public incremental update manifest')
+    for name, expected in manifest['files'].items():
+        if '/' in name or name in ('', '.', '..') or file_digest(base / name) != expected:
+            raise ValueError('update payload checksum mismatch: ' + name)
+    components = manifest.get('components', {})
+    if 'boot' in components and 'kernel_modules' not in components:
+        raise ValueError('incremental update with boot image must also carry paired kernel_modules')
+    if 'kernel_modules' in components:
+        validate_modules_archive(base / components['kernel_modules'], manifest.get('kernel_release'))
+    if 'rootfs_overlay' in components:
+        validate_overlay_archive(base / components['rootfs_overlay'])
+    if 'rpm_updates' in components:
+        validate_rpm_updates_archive(base / components['rpm_updates'])
+    return manifest
+
+
+def prepare_update(args):
+    base = args.base.expanduser().resolve(strict=True)
+    manifest = load_verified_update(base)
+    ramdisk_restore = manifest.get('ramdisk_restore', {})
+    payloads = {}
+    if ramdisk_restore:
+        if args.firmware is None:
+            raise ValueError('prepare-update requires --firmware to restore stripped ramdisk blobs')
+        fw_root = args.firmware.expanduser().resolve(strict=True)
+        for records in ramdisk_restore.values():
+            for recipe in records:
+                key = (recipe['source'], recipe['decode'])
+                if key not in payloads:
+                    payloads[key] = local_payload(fw_root, recipe)
+    print(f'Incremental update {manifest["update_id"]} and required local firmware verified. Nothing written to device.')
+    if args.check:
+        return
+
+    new_directory(args.out)
+    args.out.chmod(0o700)
+    components = manifest.get('components', {})
+    out_files = {}
+    out_components = {}
+
+    for comp_key, filename in (
+        ('boot', 'boot.img'),
+        ('installer', 'installer.img'),
+        ('recovery_ram', 'recovery-ram.img'),
+    ):
+        if comp_key not in components:
+            continue
+        template = components[comp_key]
+        data = (base / template).read_bytes()
+        records = ramdisk_restore.get(filename, [])
+        if records:
+            entries = read_cpio(boot_parts(data)[2])
+            for record in records:
+                if record['name'] in entries:
+                    raise ValueError('firmware conflicts with a base ramdisk path: ' + record['name'])
+                entries[record['name']] = (record['fields'], payloads[(record['source'], record['decode'])])
+            data = replace_ramdisk(data, write_cpio(entries))
+        (args.out / filename).write_bytes(data)
+        out_files[filename] = file_digest(args.out / filename)
+        out_components[comp_key] = filename
+
+    for comp_key in ('kernel_modules', 'rootfs_overlay', 'rpm_updates'):
+        if comp_key in components:
+            name = components[comp_key]
+            shutil.copyfile(base / name, args.out / name)
+            out_files[name] = file_digest(args.out / name)
+            out_components[comp_key] = name
+
+    stock_rom = getattr(args, 'stock_rom', None)
+    recovery_dtbo = getattr(args, 'recovery_dtbo', None)
+    if stock_rom is not None or recovery_dtbo is not None:
+        if 'recovery_ram' not in out_components:
+            raise ValueError('this incremental update does not include recovery-ram.base.img')
+        dtbo_raw = load_stock_dtbo(stock_rom, recovery_dtbo)
+        build_fixed_recovery_image(
+            (args.out / 'recovery-ram.img').read_bytes(),
+            dtbo_raw,
+            args.out / 'recovery-fixed.img',
+            avb_key_path=getattr(args, 'avb_key', None),
+            rollback_index=1,
+        )
+        out_files['recovery-fixed.img'] = file_digest(args.out / 'recovery-fixed.img')
+        out_components['recovery_fixed'] = 'recovery-fixed.img'
+
+    bundle = {
+        'format': 'liuqin-update-bundle/1',
+        'device': 'liuqin',
+        'release': manifest['release'],
+        'update_id': manifest['update_id'],
+        'min_base_release': manifest['min_base_release'],
+        'summary': manifest['summary'],
+        'kernel_release': manifest.get('kernel_release'),
+        'kernel_build_id': manifest.get('kernel_build_id'),
+        'supports_layouts': manifest.get('supports_layouts', ['linux-only', 'dual-boot']),
+        'components': out_components,
+        'rpm_packages': manifest.get('rpm_packages', []),
+        'files': out_files,
+        'file_bytes': {n: (args.out / n).stat().st_size for n in out_files},
+        'redistribution': 'private-local-only: contains user-supplied vendor firmware',
+        'requires_local_preparation': False,
+    }
+    (args.out / 'update-bundle.json').write_text(json.dumps(bundle, ensure_ascii=False, indent=2) + '\n')
+    write_checksums(args.out)
+    print(f'PRIVATE incremental update bundle {manifest["update_id"]} prepared (no password or /home touched).')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -753,6 +1112,44 @@ def main():
     local.add_argument('--check', action='store_true', help='only verify, no password prompt or outputs')
     verify = commands.add_parser('verify', help='check the public base payload hashes')
     verify.add_argument('--base', type=Path, required=True)
+
+    exp_upd = commands.add_parser('export-update',
+                                  help='maintainer: export a firmware-free incremental update base')
+    exp_upd.add_argument('--update-id', required=True)
+    exp_upd.add_argument('--summary', required=True)
+    exp_upd.add_argument('--min-base-release', default='v0.2.0-beta.1')
+    exp_upd.add_argument('--boot', type=Path)
+    exp_upd.add_argument('--installer', type=Path)
+    exp_upd.add_argument('--recovery-ram', type=Path)
+    exp_upd.add_argument('--modules', type=Path,
+                         help='paired kernel-modules.tar.gz containing ./usr/lib/modules/<kernel-release>/...')
+    exp_upd.add_argument('--overlay', type=Path,
+                         help='optional rootfs-overlay.tar.gz (must not touch /home, /etc/shadow, or private dirs)')
+    exp_upd.add_argument('--rpms', type=Path,
+                         help='optional directory of .rpm files or rpm-updates.tar.gz (must not contain liuqin-firmware)')
+    exp_upd.add_argument('--kernel-release')
+    exp_upd.add_argument('--kernel-build-id')
+    exp_upd.add_argument('--firmware', type=Path)
+    exp_upd.add_argument('--firmware-manifest', type=Path)
+    exp_upd.add_argument('--out', type=Path, required=True)
+
+    ver_upd = commands.add_parser('verify-update', help='check a public incremental update base')
+    ver_upd.add_argument('--base', type=Path, required=True)
+
+    prep_upd = commands.add_parser('prepare-update',
+                                   help='verify and assemble a PRIVATE local incremental update bundle')
+    prep_upd.add_argument('--base', type=Path, required=True)
+    prep_upd.add_argument('--firmware', type=Path,
+                          help='locally supplied pinned usr/lib/firmware directory')
+    prep_upd.add_argument('--out', type=Path)
+    prep_upd.add_argument('--stock-rom', type=Path, metavar='PATH',
+                          help='local HyperOS Fastboot ROM (.tgz or dir) to also synthesize recovery-fixed.img')
+    prep_upd.add_argument('--recovery-dtbo', type=Path, metavar='FILE',
+                          help='explicit stock dtbo.img (alternative to --stock-rom for recovery-fixed.img)')
+    prep_upd.add_argument('--avb-key', type=Path, metavar='FILE',
+                          help='optional local RSA2048 PEM key for AVB signing of recovery-fixed.img')
+    prep_upd.add_argument('--check', action='store_true', help='only verify, no outputs')
+
     args = parser.parse_args()
     try:
         if args.command == 'export':
@@ -760,6 +1157,15 @@ def main():
         elif args.command == 'verify':
             load_verified(args.base)
             print('Public base payload checksums verified')
+        elif args.command == 'export-update':
+            export_update(args)
+        elif args.command == 'verify-update':
+            load_verified_update(args.base)
+            print('Public incremental update checksums and invariants verified')
+        elif args.command == 'prepare-update':
+            if not args.check and args.out is None:
+                parser.error('prepare-update needs --out unless --check is used')
+            prepare_update(args)
         else:
             if not args.check and args.out is None:
                 parser.error('prepare needs --out unless --check is used')

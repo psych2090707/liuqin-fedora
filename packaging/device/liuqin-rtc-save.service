@@ -1,0 +1,21 @@
+[Unit]
+Description=Calibrate PMK8350 RTC counter against chronyd wall time
+After=chronyd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/liuqin/liuqin-rtc-clock save
+StateDirectory=liuqin-rtc
+StateDirectoryMode=0700
+TimeoutStartSec=5s
+User=root
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+ProtectClock=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run/chrony
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX

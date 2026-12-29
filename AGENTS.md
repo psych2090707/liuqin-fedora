@@ -9,8 +9,11 @@ first.
 - Use only the release artifacts and the exact commands in INSTALL.md. Check
   the artifact SHA256 before unpacking.
 - Prefer the single entry: `liuqin-install.py` on Linux, `install-liuqin.ps1`
-  on Windows. Run doctor, fetch, firmware, prepare and `--dry-run` before any
-  write; read `liuqin-install-report.json` instead of guessing from prose.
+  on Windows. For fresh installs run doctor, fetch, firmware, prepare and
+  `--dry-run` before any write; for existing v0.2.0-beta.1 tablets prefer the
+  non-destructive incremental path (`prepare-update` + `update --check` +
+  `update`). Read `liuqin-install-report.json` / `liuqin-update-report.json`
+  instead of guessing from prose.
 - Verify the model is liuqin, the bootloader is unlocked and the layout is a
   supported starting layout (`--layout linux-only` for single-boot or
   `--layout dual-boot` for Route 3 dual-boot) before any write.
@@ -21,8 +24,10 @@ first.
   server; that check runs before any partition change.
 - Do not operate graphical menus or change host networking or firewall
   settings without the user's explicit permission.
-- Windows USB networking, real flashing, first boot and recovery are not yet
-  hardware-verified; say so instead of claiming success.
+- Community users have reported successful fresh installs on Linux, while
+  Windows USB networking, the Tianma panel touch fix and the v0.3.0
+  incremental updater are not yet independently hardware-verified on a second
+  stock tablet; say so instead of claiming verification.
 - Report the exact command, artifact SHA256 and observed output; never claim a
   device test that was not performed.
 

@@ -1,0 +1,7 @@
+# First-boot keepalive for liuqin offline RTC restore and pre-login backlight restore.
+# Sorts before Fedora's 99-default-disable.preset so `systemctl preset-all` keeps
+# these device units enabled on freshly flashed images.
+
+enable liuqin-rtc-restore.service
+enable liuqin-rtc-save.timer
+enable liuqin-backlight-restore.service

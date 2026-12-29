@@ -1,0 +1,137 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""Restore wall time across offline power-off using the read-only PMK8350 counter.
+
+PMK8350 (/sys/class/rtc/rtc0, driver rtc-pm8xxx) counts elapsed seconds across
+power-off without storing a Unix epoch. Android keeps its own offset separately;
+this helper NEVER writes to /dev/rtc0 or Android's offset.
+
+- `save`: queries chronyd's local tracking status (same bounded uncertainty
+  check as liuqin-clock-save), then atomically records `<rtc_counter> <unix_sec>`
+  in /var/lib/liuqin-rtc/calibration.
+- `restore`: runs early in boot before chronyd/time-set.target, reads the
+  current rtc-pm8xxx counter, verifies no reset/wrap/expiry, and advances
+  CLOCK_REALTIME when the system clock is behind.
+
+Reference: Seeker0472/liuqin-nixos commit 0c646a9ea6ee, adapted for Fedora chronyd.
+"""
+import csv
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+RTC = Path("/sys/class/rtc/rtc0")
+STATE = Path("/var/lib/liuqin-rtc/calibration")
+MIN_EPOCH = 1704067200  # 2024-01-01
+MAX_AGE = 180 * 86400
+MAX_SAVE_UNCERTAINTY = 8.0
+
+
+def read_counter(rtc_dir=RTC):
+    name = (rtc_dir / "name").read_text(encoding="ascii").split(" ", 1)[0].strip()
+    if name != "rtc-pm8xxx":
+        raise ValueError(f"unexpected rtc driver: {name}")
+    value = int((rtc_dir / "since_epoch").read_text(encoding="ascii").strip())
+    if not 0 < value < 2**32:
+        raise ValueError(f"invalid RTC counter: {value}")
+    return value
+
+
+def chrony_synced():
+    """Return True when chronyd reports a valid, bounded NTP synchronization."""
+    try:
+        result = subprocess.run(
+            ["/usr/bin/chronyc", "-u", "root", "-n", "-c",
+             "-h", "/run/chrony/chronyd.sock", "tracking"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+            stderr=subprocess.DEVNULL, timeout=3, check=False,
+            env={"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin"},
+        )
+        if result.returncode != 0 or len(result.stdout) > 4096:
+            return False
+        rows = list(csv.reader(result.stdout.splitlines()))
+        if len(rows) != 1 or len(rows[0]) != 14:
+            return False
+        row = rows[0]
+        ref_id = int(row[0], 16)
+        stratum = int(row[2])
+        if not 0 < ref_id < 2**32 or ref_id == 0x7F7F0101 or not 1 <= stratum <= 15:
+            return False
+        if row[13] not in ("Normal", "Insert second", "Delete second"):
+            return False
+        correction, delay, dispersion = (float(row[i]) for i in (4, 10, 11))
+        if not all(math.isfinite(x) for x in (correction, delay, dispersion)):
+            return False
+        if abs(correction) > 0.5 or delay < 0 or dispersion < 0:
+            return False
+        return (abs(correction) + dispersion + delay / 2.0) <= MAX_SAVE_UNCERTAINTY
+    except (OSError, ValueError, csv.Error, subprocess.TimeoutExpired):
+        return False
+
+
+def save(*, rtc_dir=RTC, state_path=STATE, sync_check=chrony_synced, now_fn=time.time):
+    if not sync_check():
+        raise ValueError("chronyd is not synchronized")
+    raw = read_counter(rtc_dir)
+    now = int(now_fn())
+    if now < MIN_EPOCH:
+        raise ValueError("system clock before minimum valid epoch")
+    state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=".cal-", dir=state_path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(f"{raw} {now}\n".encode("ascii"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, state_path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+    return raw, now
+
+
+def restore(*, rtc_dir=RTC, state_path=STATE, sync_check=chrony_synced,
+            now_fn=time.time, settime_fn=time.clock_settime):
+    st = state_path.stat()
+    parts = state_path.read_text(encoding="ascii").split()
+    if len(parts) != 2:
+        raise ValueError("corrupt calibration record")
+    old, unix = int(parts[0]), int(parts[1])
+    raw = read_counter(rtc_dir)
+    elapsed = raw - old
+    if old <= 0 or not 0 <= elapsed <= MAX_AGE:
+        raise ValueError(f"RTC reset or expired sample (elapsed={elapsed})")
+    if unix < MIN_EPOCH or abs(st.st_mtime - unix) > 10:
+        raise ValueError("calibration timestamp mismatch")
+    target = unix + elapsed
+    if sync_check() or target <= now_fn():
+        return None
+    settime_fn(time.CLOCK_REALTIME, target)
+    return target, raw, elapsed
+
+
+def main():
+    if sys.argv[1:] not in (["restore"], ["save"]):
+        sys.exit("usage: liuqin-rtc-clock restore|save")
+    try:
+        if sys.argv[1] == "save":
+            raw, now = save()
+            print(f"Calibrated PMK8350 RTC counter {raw} against Unix time {now}")
+        else:
+            res = restore()
+            if res is None:
+                print("Keeping synchronized or newer system clock")
+            else:
+                target, raw, elapsed = res
+                print(f"Restored Unix time {target} from PMK8350 RTC {raw} (elapsed {elapsed}s)")
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Skipping RTC calibration: {exc}")
+
+
+if __name__ == "__main__":
+    main()

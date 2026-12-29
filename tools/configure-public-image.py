@@ -64,6 +64,8 @@ def configure(root, user):
     core_units = required_units + ['systemd-resolved.service', 'chronyd.service',
                                   'systemd-oomd.service', 'fstrim.timer', 'tuned.service',
                                   'tuned-ppd.service', 'liuqin-backlight-default.service',
+                                  'liuqin-backlight-restore.service',
+                                  'liuqin-rtc-restore.service', 'liuqin-rtc-save.timer',
                                   'liuqin-clock-save.timer', 'liuqin-clock-shutdown.service']
     disabled_units = ['sshd.service', 'sshd.socket', 'liuqin-fpc-stable-module.service',
                       'liuqin-slpi.service', 'liuqin-sensor-proxy-refresh.service',
@@ -88,7 +90,7 @@ def configure(root, user):
     if custom_input.exists():
         custom_input.replace(optional / custom_input.name)
     extensions = root / 'etc/dconf/db/local.d/30-liuqin-gnome-extensions'
-    extensions.write_text("[org/gnome/shell]\nenabled-extensions=['liuqin-stylus-battery@liuqin']\n")
+    extensions.write_text("[org/gnome/shell]\nenabled-extensions=['liuqin-stylus-battery@liuqin', 'liuqin-brightness-persist@liuqin.local']\n")
     extensions.chmod(0o644)
     subprocess.run(['chroot', str(root), 'dconf', 'update'], check=True)
     # Simulate the same preset operation systemd performs on first boot, with
@@ -114,9 +116,10 @@ def configure(root, user):
     policy = {
         'format': 'liuqin-public-image/1', 'desktop_user': user,
         'requires_local_preparation': True,
-        'default': ['powerd', 'keyboard-nowake', 'stylus-battery', 'native-ibus'],
+        'default': ['powerd', 'keyboard-nowake', 'stylus-battery', 'brightness-persist',
+                    'rtc-restore', 'backlight-restore', 'native-ibus'],
         'optional_disabled': ['custom-osk', 'light-style', 'appearance-sync', 'fingerprint'],
-        'dual_boot': 'not verified; not supported by this first release',
+        'dual_boot': 'supported via --layout dual-boot (Route 3 native touch Recovery)',
         'root_password_login': 'locked', 'sshd': 'disabled',
     }
     (root / 'usr/share/liuqin/public-image.json').write_text(json.dumps(policy, indent=2) + '\n')

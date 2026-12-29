@@ -1,0 +1,84 @@
+Subject: PM: wakeirq: let genirq arm dedicated level wake IRQs when possible
+
+A PCIe WAKE# line can remain active while the link comes back. If the
+PM core enables the dedicated IRQ before suspend_device_irqs(), genirq
+treats it as an ordinary enabled IRQ and may unmask it on resume.
+On SM8475 the threaded handler then ran over 20,000 times before the
+sleep task got to device_wakeup_disarm_wake_irqs().
+
+Leave a disabled level IRQ to genirq when the chip advertises
+IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND. This pairs enabling the line with
+IRQD_WAKEUP_ARMED and restores its disabled state before dispatch can
+resume. Record manual enables so disarm balances only its own work.
+Leave runtime wake, shared I/O IRQs and edge-triggered IRQs alone.
+
+FIXME(upstream): Drop once dedicated level wake IRQs stay masked
+during resume until the device can service the asserted line.
+
+diff --git a/drivers/base/power/power.h b/drivers/base/power/power.h
+index 8823ace..59c0282 100644
+--- a/drivers/base/power/power.h
++++ b/drivers/base/power/power.h
+@@ -30,6 +30,7 @@ extern u64 pm_runtime_active_time(struct device *dev);
+ 					 WAKE_IRQ_DEDICATED_MANAGED | \
+ 					 WAKE_IRQ_DEDICATED_REVERSE)
+ #define WAKE_IRQ_DEDICATED_ENABLED	BIT(3)
++#define WAKE_IRQ_DEDICATED_SYS_ENABLED	BIT(4)
+ 
+ struct wake_irq {
+ 	struct device *dev;
+diff --git a/drivers/base/power/wakeirq.c b/drivers/base/power/wakeirq.c
+index ad23f0f..958a517 100644
+--- a/drivers/base/power/wakeirq.c
++++ b/drivers/base/power/wakeirq.c
+@@ -351,6 +351,25 @@ void dev_pm_enable_wake_irq_complete(struct device *dev)
+ 	}
+ }
+ 
++/*
++ * For a dedicated level IRQ held asserted through resume, enabling it
++ * here lets resume_device_irqs() retrigger the handler until disarm.
++ * Let genirq enable it only while armed if the chip supports that.
++ * Keep enabling edge IRQs early so a pulse before suspend isn't lost.
++ */
++static bool wake_irq_needs_enable(struct wake_irq *wirq)
++{
++	struct irq_data *data;
++
++	if (!(wirq->status & WAKE_IRQ_DEDICATED_ALLOCATED) ||
++	    (wirq->status & WAKE_IRQ_DEDICATED_ENABLED))
++		return false;
++
++	data = irq_get_irq_data(wirq->irq);
++	return !irqd_is_level_type(data) ||
++	       !(irq_data_get_irq_chip(data)->flags & IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND);
++}
++
+ /**
+  * dev_pm_arm_wake_irq - Arm device wake-up
+  * @wirq: Device wake-up interrupt
+@@ -364,9 +383,10 @@ void dev_pm_arm_wake_irq(struct wake_irq *wirq)
+ 		return;
+ 
+ 	if (device_may_wakeup(wirq->dev)) {
+-		if (wirq->status & WAKE_IRQ_DEDICATED_ALLOCATED &&
+-		    !(wirq->status & WAKE_IRQ_DEDICATED_ENABLED))
++		if (wake_irq_needs_enable(wirq)) {
+ 			enable_irq(wirq->irq);
++			wirq->status |= WAKE_IRQ_DEDICATED_SYS_ENABLED;
++		}
+ 
+ 		enable_irq_wake(wirq->irq);
+ 	}
+@@ -387,8 +407,9 @@ void dev_pm_disarm_wake_irq(struct wake_irq *wirq)
+ 	if (device_may_wakeup(wirq->dev)) {
+ 		disable_irq_wake(wirq->irq);
+ 
+-		if (wirq->status & WAKE_IRQ_DEDICATED_ALLOCATED &&
+-		    !(wirq->status & WAKE_IRQ_DEDICATED_ENABLED))
++		if (wirq->status & WAKE_IRQ_DEDICATED_SYS_ENABLED) {
++			wirq->status &= ~WAKE_IRQ_DEDICATED_SYS_ENABLED;
+ 			disable_irq_nosync(wirq->irq);
++		}
+ 	}
+ }

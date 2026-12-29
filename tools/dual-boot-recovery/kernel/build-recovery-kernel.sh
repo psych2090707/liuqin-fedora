@@ -6,9 +6,10 @@ export LC_ALL=C
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 PROJECT=$(cd -- "$HERE/../../.." && pwd)
-ARCHIVE=${LIUQIN_737_ARCHIVE:-$PROJECT/out/kernel-stable-upgrade/downloads/linux-7.3.7.tar.xz}
-WORK=${LIUQIN_REC_WORK:-/tmp/liuqin-recovery-7.3.7}
-OUT=${LIUQIN_REC_OUT:-$PROJECT/out/dual-boot/build/kernel-7.3.7}
+KVER=${LIUQIN_REC_KVER:-7.3.7}
+ARCHIVE=${LIUQIN_REC_ARCHIVE:-${LIUQIN_737_ARCHIVE:-$PROJECT/out/kernel-stable-upgrade/downloads/linux-${KVER}.tar.xz}}
+WORK=${LIUQIN_REC_WORK:-/tmp/liuqin-recovery-${KVER}}
+OUT=${LIUQIN_REC_OUT:-$PROJECT/out/dual-boot/build/kernel-${KVER}}
 JOBS=${JOBS:-$(nproc)}
 
 [ -f "$ARCHIVE" ] || { echo "missing archive: $ARCHIVE" >&2; exit 1; }
@@ -16,18 +17,18 @@ JOBS=${JOBS:-$(nproc)}
 rm -rf "$WORK" "$OUT"
 mkdir -p "$WORK/src" "$WORK/obj" "$WORK/touch" "$OUT"
 
-echo "[1/5] Extracting Linux 7.3.7..."
+echo "[1/5] Extracting Linux ${KVER}..."
 tar -xJf "$ARCHIVE" --strip-components=1 -C "$WORK/src"
 
-echo "[2/5] Applying project 7.3.7 series + Recovery peripheral handoff patch..."
-SERIES="$PROJECT/kernel/experiments/linux-7.3.7/patches/series"
+echo "[2/5] Applying project ${KVER} series + Recovery peripheral handoff patch..."
+SERIES="$PROJECT/kernel/experiments/linux-${KVER}/patches/series"
 while IFS= read -r name; do
     [[ -z $name || $name == \#* ]] && continue
-    git -C "$WORK/src" apply "$PROJECT/kernel/experiments/linux-7.3.7/patches/$name"
+    git -C "$WORK/src" apply "$PROJECT/kernel/experiments/linux-${KVER}/patches/$name"
 done < "$SERIES"
 git -C "$WORK/src" apply "$HERE/patches/0001-recovery-peripheral-handoff.patch"
 
-echo "[3/5] Configuring compact Recovery 7.3.7 kernel..."
+echo "[3/5] Configuring compact Recovery ${KVER} kernel..."
 cp "$PROJECT/kernel/experiments/linux-7.3.1/seed.config" "$WORK/obj/.config"
 cp "$HERE/recovery.config" "$WORK/recovery.config"
 (cd "$WORK/src" && scripts/kconfig/merge_config.sh -m -O "$WORK/obj" \

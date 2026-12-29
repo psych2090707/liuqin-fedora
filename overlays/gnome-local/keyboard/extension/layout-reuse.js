@@ -20,13 +20,14 @@ export function resolveModel(group, purpose, purposes, exists) {
     return candidates.find(exists) ?? `missing:${group}:${purpose}`;
 }
 
-export function layoutKey(group, purpose, purposes) {
+export function layoutKey(group, purpose, purposes, emojiVisible = true) {
     const textPurposes = [purposes.NORMAL, purposes.ALPHA, purposes.PASSWORD];
-    // These three purposes take exactly the same model-selection branch and
-    // all show the emoji key in upstream keyboard.js. All other purposes stay
-    // separate, including TERMINAL, PIN, numeric, URL and email layouts.
+    // These three purposes take exactly the same model-selection branch.
+    // Include emojiVisible so NO_EMOJI content hints rebuild and update
+    // Keyboard._emojiVisible instead of looping through reuse on every hint.
     return JSON.stringify([group,
-        textPurposes.includes(purpose) ? 'text-with-emoji' : purpose]);
+        textPurposes.includes(purpose) ? 'text-with-emoji' : purpose,
+        Boolean(emojiVisible)]);
 }
 
 export function installLayoutReuse({Keyboard, purposes,
@@ -35,9 +36,14 @@ export function installLayoutReuse({Keyboard, purposes,
     const currentLayouts = new WeakMap();
 
     Keyboard.prototype._updateLayout = function (group, purpose) {
-        const key = layoutKey(modelIdentity(group, purpose), purpose, purposes);
+        const emojiVisible = typeof this._shouldShowEmoji === 'function'
+            ? Boolean(this._shouldShowEmoji())
+            : true;
+        const key = layoutKey(modelIdentity(group, purpose), purpose, purposes,
+            emojiVisible);
         const previous = currentLayouts.get(this);
         if (previous?.key === key && previous.actor === this._currentLayout &&
+            (this._emojiVisible === undefined || this._emojiVisible === emojiVisible) &&
             this._currentLayout && this._layers?.default) {
             // A lock boundary must not retain sticky modifiers, a held key,
             // delete repeat, suggestions, or the language menu. _updateKeys()

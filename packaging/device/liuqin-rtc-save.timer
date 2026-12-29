@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodically calibrate PMK8350 RTC counter without waking liuqin
+
+[Timer]
+OnBootSec=90s
+OnUnitInactiveSec=1h
+AccuracySec=30s
+WakeSystem=false
+Persistent=false
+
+[Install]
+WantedBy=timers.target

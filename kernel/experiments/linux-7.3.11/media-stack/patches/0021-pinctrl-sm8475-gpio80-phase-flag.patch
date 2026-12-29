@@ -1,0 +1,19 @@
+From: liuqin Fedora maintainers <liuqin@localhost>
+Subject: [PATCH] pinctrl: qcom: sm8475: include gpio80 in phase_flag_groups
+
+Source: Seeker0472/liuqin-nixos commit 996345cb5003.
+Matches the phase_flag function advertised by the GPIO80 pin group.
+---
+diff --git a/drivers/pinctrl/qcom/pinctrl-sm8475.c b/drivers/pinctrl/qcom/pinctrl-sm8475.c
+index 6f1aa51..5effc46 100644
+--- a/drivers/pinctrl/qcom/pinctrl-sm8475.c
++++ b/drivers/pinctrl/qcom/pinctrl-sm8475.c
+@@ -951,7 +951,7 @@ static const char * const pcie1_clkreqn_groups[] = {
+ static const char * const phase_flag_groups[] = {
+ 	"gpio4", "gpio5", "gpio6", "gpio7", "gpio10", "gpio11", "gpio12",
+ 	"gpio13", "gpio14", "gpio15", "gpio16", "gpio17", "gpio18", "gpio19",
+-	"gpio25", "gpio26", "gpio76", "gpio77", "gpio78", "gpio79", "gpio81",
++	"gpio25", "gpio26", "gpio76", "gpio77", "gpio78", "gpio79", "gpio80", "gpio81",
+ 	"gpio82", "gpio83", "gpio92", "gpio93", "gpio94", "gpio95", "gpio96",
+ 	"gpio97", "gpio98", "gpio99",
+ };

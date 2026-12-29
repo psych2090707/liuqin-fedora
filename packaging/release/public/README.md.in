@@ -2,14 +2,15 @@
 
 **适用于小米平板 6 Pro（liuqin / SM8475）的 Fedora Linux 移植项目。**
 
-当前版本基于 Fedora 45、GNOME 51 和 Linux 7.3.7（`7.3.7-liuqin-upstream2`），**同时提供 Linux 单系统与 HyperOS + Fedora 脱电脑双系统（路线 3 固定原生触控 Recovery）安装方案**。
+当前版本基于 Fedora 45、GNOME 51.2 和 Linux 7.3.7（`7.3.7-liuqin-upstream3`），**同时提供 Linux 单系统、HyperOS + Fedora 脱电脑双系统（路线 3 固定原生触控 Recovery）的完整安装镜像，以及面向已刷机用户的无损增量更新包（`liuqin-public-update/1`）**。
 
-**[下载 v0.2.0-beta.1 并查看更新说明](https://github.com/psych2090707/liuqin-fedora/releases/tag/v0.2.0-beta.1)** · 2026-12-07 · 里程碑测试预发布（Pre-release）
+**[下载 v0.3.0 并查看更新说明](https://github.com/psych2090707/liuqin-fedora/releases/tag/v0.3.0)** · 2026-12-29
 
-- **单系统 & 脱电脑双系统二合一**：`liuqin-install.py` 同时支持 `--layout linux-only`（全盘单系统）与 `--layout dual-boot`（路线 3 双系统：在固定原生触控 `recovery_a` 内直接手指点按切换 Fedora 与 HyperOS，无需电脑、无需键盘套、HyperOS 免 Root，支持 128G/256G/512G 自定义分区比例）。
-- **Linux 7.3.7 相机与硬编/硬解全栈**：前摄 IMX596 + 后摄 S5KJN1 均启用 IFE680 硬件 ISP 与开机自动读取本机 EEPROM 校准，支持后摄 GT9764 自动对焦（退流下电）与闪光灯、Iris2 H.264/H.265 4K 60fps 安全硬件编码，并修复 Showtime 硬解 `seek(0)` 卡死与 60fps 播放撕裂。
-- **声音削波与 GTK 色块修复**：`liuqin-audio 0.6.3` 将 CS35L41 数字增益从 `+12 dB` 削波改回 `0 dB` 并开启 DRE 与动态硬件噪声门；镜像预装带 `FD_MESA_DEBUG=flush` 构造器的补丁版 `libadwaita`（与 `libwacom*`、`libcamera*` 一并加入 `dnf versionlock` 保护）。
-- **延续低功耗待机与输入体验**：保留 `--standby-dt` 5 项低待机设备树修正与正式版挂起关无线钩子 `55-liuqin-radio-off`，预装定制屏幕键盘 v10（修复中文退格）与触控笔电量顶栏扩展。
+- **天马屏 & 华星屏触控固件自动选择**：桌面内核 `7.3.7-liuqin-upstream3` 与触控 Recovery 内核同步按启动参数自动切换 `mdss_dsi_m81_36_02_0a`（天马 `fw_tm.bin`）与 `mdss_dsi_m81_42_02_0b`（华星 `fw_csot.bin`），修复天马屏半屏触控与手写笔镜像反转。
+- **首次同时提供无损增量更新包（`liuqin-public-update/1`）**：已刷 `v0.2.0-beta.1` 的单/双系统用户可选择电脑端 `liuqin-install.py update` 或平板机内 `sudo liuqin-apply-update` 无损升级，不动分区表、不清 `userdata`、不碰 `/home` 与密码，自动保留旧模块与回退槽。
+- **声音调音升级（`liuqin-audio 0.6.4-1`）**：修正横屏左右声道分组（`TL+TR` 左 / `BL+BR` 右）与 4.0 映射，并新增系统级 WirePlumber 内联扬声器 EQ（客观实测 `250 Hz→4 kHz` 倾斜降低 `11.4 dB`，零额外虚拟设备、不影响外接音频）。
+- **手写笔崩溃修复与 GNOME 51.2**：预装合入 4 项上游追踪 Wayland 手写笔/光标 `SIGSEGV` 修复的 `mutter-51.2-1.fc45.liuqin1`、官方 `gnome-shell 51.2`（含登录/密码框修复）与 `libwacom 2.20.1-1.fc45.liuqin1`，与 `libadwaita`、`libcamera*` 一并加入 `/etc/dnf/versionlock.toml` 保护。
+- **16 天长跑验证与日常细节打磨**：`7.3.7` 基线实测连续运行 16 天零重启、零睡死，纯电池长睡 `0.33–0.40%/h`；内核启用 `CONFIG_NFT_FIB_*=m` 修复 `firewalld` 默认 `IPv6_rpfilter=strict` 开机退出；`liuqin-powerd` 改为事件驱动自适应唤醒（熄屏空闲 0 ticks/10s）并放行多会话挂起；新增 PMK8350 离线走时恢复、登录前背光恢复、无 EDID 亮度持久化扩展与屏幕键盘 `NO_EMOJI` 缓存修复。
 
 ## 键盘新视觉
 
@@ -35,7 +36,7 @@ https://github.com/psych2090707/liuqin-fedora
 ### 手动安装
 
 1. **确认设备**：仅适用于小米平板 6 Pro（`liuqin`），需要事先解锁 Bootloader。
-2. **获取文件**：从 [v0.2.0-beta.1 发布页](https://github.com/psych2090707/liuqin-fedora/releases/tag/v0.2.0-beta.1) 下载两个 `*-base.tar.part-*` 分卷和 `BASE.SHA256`，按发布说明合并并校验。GitHub 自动生成的 *Source code* 压缩包不是系统镜像。
+2. **获取文件**：从 [v0.3.0 发布页](https://github.com/psych2090707/liuqin-fedora/releases/tag/v0.3.0) 下载完整安装分卷（两个 `*-base.tar.part-*` 和 `BASE.SHA256`）或无损增量包（`liuqin-update-v0.3.0-base.tar.gz`，仅适用于已刷 `v0.2.0-beta.1` 的设备）。GitHub 自动生成的 *Source code* 压缩包不是系统镜像。
 3. **运行安装工具**：在 Windows 11 或 Linux 电脑上解压安装包，进入其目录，先检查安装环境：
    - Windows：`powershell -ExecutionPolicy Bypass -File install-liuqin.ps1 doctor`
    - Linux：`python3 liuqin-install.py doctor`
@@ -48,7 +49,7 @@ https://github.com/psych2090707/liuqin-fedora
 
 ## 硬件支持
 
-显示、触屏、Wi-Fi、磁吸键盘、触控笔、前后双摄（IFE680 硬件 ISP + 自动对焦 + 闪光灯）、Iris2 4K 60fps 硬编/硬解、Showtime 无撕裂回放、四声道扬声器与路线 3 脱电脑双系统切换均已在维护者实机验证。公开安装包的自动旋转（SLPI）仍默认关闭以防与不同版本底包失配，7.3.7 内核下的长时纯电池待机仍待复测。
+显示、触屏、Wi-Fi、防火墙默认严格模式、磁吸键盘、触控笔、前后双摄（IFE680 硬件 ISP + 自动对焦 + 闪光灯）、Iris2 4K 60fps 硬编/硬解、Showtime 无撕裂回放、四声道扬声器与系统级 EQ、PMK8350 离线走时恢复、亮度持久化、16 天长待机（`0.33–0.40%/h`）与路线 3 脱电脑双系统切换均已在维护者实机验证；多位社区用户也已使用公共安装器在原厂机上实刷过 `v0.2.0-beta.1`。公开安装包的自动旋转（SLPI）仍默认关闭以防与不同版本底包失配。
 
 扬声器四声道调音已纳入本地准备流程，所需文件见 [原厂调音说明](STOCK-AUDIO.md)。
 

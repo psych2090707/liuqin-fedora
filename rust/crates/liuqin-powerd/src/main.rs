@@ -36,6 +36,13 @@ const MARKER_FILE: &str = "power-key-action";
 const STATE_HEARTBEAT_MS: u64 = 60_000;
 const STARTUP_MARKER_MS: u64 = 30_000;
 const SESSION_RECONNECT_MS: u64 = 2_000;
+const LONG_PRESS_MS: u64 = 1_500;
+const CONFIG_CHECK_AWAKE_MS: u64 = 5_000;
+const CONFIG_CHECK_IDLE_DARK_MS: u64 = 30_000;
+const DISPLAY_CHECK_ACTIVE_MS: u64 = 500;
+const DISPLAY_CHECK_AWAKE_MS: u64 = 5_000;
+const DISPLAY_CHECK_IDLE_DARK_MS: u64 = 30_000;
+const STATE_DIR_RETRY_MS: u64 = 2_000;
 
 #[derive(Debug)]
 enum Event {
@@ -95,6 +102,7 @@ struct Runtime {
     last_state_json: Option<String>,
     last_state_write_ms: Option<u64>,
     last_config_text: String,
+    last_config_meta: Option<(std::time::SystemTime, u64)>,
     last_config_check_ms: u64,
     last_session_attempt_ms: u64,
     last_recovery_ms: Option<u64>,
@@ -820,14 +828,16 @@ async fn main() -> Result<()> {
         dry_run
     );
 
+    let config_meta_initial = config_meta(CONFIG);
     let config_text = fs::read_to_string(CONFIG).unwrap_or_default();
-    let mut core = PowerCore::new(Config::parse(&config_text), now_ms());
+    let startup_now = now_ms();
+    let mut core = PowerCore::new(Config::parse(&config_text), startup_now);
     if marker_recent(&marker_path) {
         info!("recent power-key marker present; startup suspend suppressed");
         core.user_override = true;
         core.skip_startup_suspend();
     }
-    let startup_actions = core.initial(lid, on_battery, reading.lit, now_ms());
+    let startup_actions = core.initial(lid, on_battery, reading.lit, startup_now);
     if core.user_override {
         core.skip_startup_suspend();
     }
@@ -843,11 +853,12 @@ async fn main() -> Result<()> {
         last_state_json: None,
         last_state_write_ms: None,
         last_config_text: config_text,
-        last_config_check_ms: 0,
-        last_session_attempt_ms: 0,
+        last_config_meta: config_meta_initial,
+        last_config_check_ms: startup_now,
+        last_session_attempt_ms: startup_now,
         last_recovery_ms: None,
-        last_display_check_ms: 0,
-        last_state_dir_attempt_ms: 0,
+        last_display_check_ms: startup_now,
+        last_state_dir_attempt_ms: startup_now,
         pending_lid: None,
         held: None,
         rtc_alarm_set: false,
@@ -870,11 +881,11 @@ async fn main() -> Result<()> {
     run_actions(&mut runtime, actions, &tx).await;
     write_state(&mut runtime, now_ms());
 
-    let mut ticker = tokio::time::interval(Duration::from_millis(100));
     let mut sigterm = signal(SignalKind::terminate()).context("cannot install SIGTERM handler")?;
     let mut sigint = signal(SignalKind::interrupt()).context("cannot install SIGINT handler")?;
 
     loop {
+        let wait_ms = next_wakeup_delay_ms(&runtime, now_ms());
         tokio::select! {
             _ = sigterm.recv() => {
                 info!("SIGTERM received; stopping");
@@ -884,7 +895,7 @@ async fn main() -> Result<()> {
                 info!("SIGINT received; stopping");
                 break;
             }
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {
                 let now = now_ms();
                 let mut actions = Vec::new();
 
@@ -892,6 +903,7 @@ async fn main() -> Result<()> {
                     if now.saturating_sub(at) >= LID_DEBOUNCE_MS {
                         runtime.pending_lid = None;
                         clear_marker(&runtime.marker_path);
+                        maybe_reload_config(&mut runtime, now);
                         info!("lid {}", if closed { "closed" } else { "opened" });
                         actions.extend(runtime.core.lid_changed(closed, now));
                         if !closed {
@@ -901,7 +913,7 @@ async fn main() -> Result<()> {
                 }
 
                 if let Some(mut held) = runtime.held {
-                    if !held.long_fired && now.saturating_sub(held.at_ms) >= 1_500 {
+                    if !held.long_fired && now.saturating_sub(held.at_ms) >= LONG_PRESS_MS {
                         held.long_fired = true;
                         runtime.held = Some(held);
                         info!("power key long press");
@@ -922,16 +934,10 @@ async fn main() -> Result<()> {
                     run_actions(&mut runtime, actions, &tx).await;
                 }
 
-                if now.saturating_sub(runtime.last_config_check_ms) >= 1_000 {
-                    runtime.last_config_check_ms = now;
-                    if let Ok(text) = fs::read_to_string(CONFIG) {
-                        if text != runtime.last_config_text {
-                            runtime.last_config_text = text.clone();
-                            let config = Config::parse(&text);
-                            info!("power policy reloaded: {config:?}");
-                            runtime.core.set_config(config);
-                        }
-                    }
+                if now.saturating_sub(runtime.last_config_check_ms)
+                    >= config_check_interval_ms(&runtime, now)
+                {
+                    maybe_reload_config(&mut runtime, now);
                 }
 
                 if runtime.session.conn().is_none()
@@ -941,11 +947,13 @@ async fn main() -> Result<()> {
                     runtime.session.ensure().await;
                 }
 
-                // Keep the physical screen fact fresh.  Mutter's mode alone is
-                // not trusted: a failed NVT resume can leave mode 0 while the
-                // panel and DSI connector are still off.  Twice a second is
-                // enough; the 100 ms tick exists for the long-press timer.
-                if now.saturating_sub(runtime.last_display_check_ms) >= 500 {
+                // Keep the physical screen fact fresh without busy polling.
+                // Mutter PropertiesChanged and key/lid/sleep events wake this
+                // loop immediately; periodic polling backs off when stably dark
+                // and only runs at 500 ms during active transitions/recovery.
+                if now.saturating_sub(runtime.last_display_check_ms)
+                    >= display_check_interval_ms(&runtime, now)
+                {
                     runtime.last_display_check_ms = now;
                     let mode = runtime.session.mode().await;
                     let reading = read_display(mode);
@@ -957,7 +965,7 @@ async fn main() -> Result<()> {
                 // /run/user/1000 appears only after the user manager starts.
                 // Service startup can precede it, so retry the state directory.
                 if !runtime.state_path.parent().map(Path::exists).unwrap_or(false)
-                    && now.saturating_sub(runtime.last_state_dir_attempt_ms) >= 2_000
+                    && now.saturating_sub(runtime.last_state_dir_attempt_ms) >= STATE_DIR_RETRY_MS
                 {
                     runtime.last_state_dir_attempt_ms = now;
                     if let Some(parent) = runtime.state_path.parent() {
@@ -975,7 +983,9 @@ async fn main() -> Result<()> {
                             debug!("power key down while already held; ignored");
                             continue;
                         }
+                        maybe_reload_config(&mut runtime, now);
                         let reading = read_display(runtime.session.mode().await);
+                        runtime.last_display_check_ms = now;
                         let gnome_action = runtime.session.gnome_power_action().await;
                         runtime.held = Some(HeldPress {
                             at_ms: now,
@@ -1085,6 +1095,7 @@ async fn main() -> Result<()> {
                         runtime.core.display_changed(mode, now);
                         let reading = read_display(Some(mode));
                         runtime.core.set_screen_lit(reading.lit);
+                        runtime.last_display_check_ms = now;
                         if reading.lit {
                             info!("display on (PowerSaveMode={mode})");
                         } else {
@@ -1613,4 +1624,220 @@ fn value_mode(value: &OwnedVariant) -> Option<u32> {
         .downcast_ref::<i32>()
         .ok()
         .map(|mode| mode.max(0) as u32)
+}
+
+fn config_meta(path: &str) -> Option<(std::time::SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn maybe_reload_config(runtime: &mut Runtime, now: u64) {
+    runtime.last_config_check_ms = now;
+    let meta = config_meta(CONFIG);
+    if meta.is_some() && meta == runtime.last_config_meta {
+        return;
+    }
+    if let Ok(text) = fs::read_to_string(CONFIG) {
+        runtime.last_config_meta = meta;
+        if text != runtime.last_config_text {
+            runtime.last_config_text = text.clone();
+            let config = Config::parse(&text);
+            info!("power policy reloaded: {config:?}");
+            runtime.core.set_config(config);
+        }
+    }
+}
+
+fn is_idle_dark(runtime: &Runtime, now: u64) -> bool {
+    !runtime.core.screen_lit
+        && (runtime.core.sleeping || runtime.core.power_save_mode == Some(3))
+        && runtime.held.is_none()
+        && runtime.pending_lid.is_none()
+        && !runtime.core.in_resume_grace(now)
+        && !runtime.core.suspend_pending
+        && runtime.core.fix_at_ms.is_none()
+        && runtime.core.failed_display_at_ms.is_none()
+}
+
+fn display_check_interval_ms(runtime: &Runtime, now: u64) -> u64 {
+    if runtime.held.is_some()
+        || runtime.pending_lid.is_some()
+        || runtime.core.in_resume_grace(now)
+        || runtime.core.suspend_pending
+        || runtime.core.fix_at_ms.is_some()
+        || runtime.core.failed_display_at_ms.is_some()
+    {
+        DISPLAY_CHECK_ACTIVE_MS
+    } else if is_idle_dark(runtime, now) {
+        DISPLAY_CHECK_IDLE_DARK_MS
+    } else {
+        DISPLAY_CHECK_AWAKE_MS
+    }
+}
+
+fn config_check_interval_ms(runtime: &Runtime, now: u64) -> u64 {
+    if is_idle_dark(runtime, now) {
+        CONFIG_CHECK_IDLE_DARK_MS
+    } else {
+        CONFIG_CHECK_AWAKE_MS
+    }
+}
+
+fn compute_wakeup_delay_ms(
+    now: u64,
+    core: &PowerCore,
+    held: Option<HeldPress>,
+    pending_lid: Option<(bool, u64)>,
+    display_interval_ms: u64,
+    config_interval_ms: u64,
+    last_display_check_ms: u64,
+    last_config_check_ms: u64,
+    session_connected: bool,
+    last_session_attempt_ms: u64,
+    state_dir_exists: bool,
+    last_state_dir_attempt_ms: u64,
+    last_state_write_ms: Option<u64>,
+) -> u64 {
+    let display_due = last_display_check_ms.saturating_add(display_interval_ms);
+    let config_due = last_config_check_ms.saturating_add(config_interval_ms);
+    let session_due =
+        (!session_connected).then(|| last_session_attempt_ms.saturating_add(SESSION_RECONNECT_MS));
+    let state_dir_due =
+        (!state_dir_exists).then(|| last_state_dir_attempt_ms.saturating_add(STATE_DIR_RETRY_MS));
+    let heartbeat_due = last_state_write_ms
+        .map(|last| last.saturating_add(STATE_HEARTBEAT_MS))
+        .filter(|&due| due > now)
+        .unwrap_or_else(|| now.saturating_add(STATE_HEARTBEAT_MS));
+    let pending_lid_due = pending_lid.map(|(_, at)| at.saturating_add(LID_DEBOUNCE_MS));
+    let held_due = held
+        .filter(|item| !item.long_fired)
+        .map(|item| item.at_ms.saturating_add(LONG_PRESS_MS));
+    let resume_grace_due = core
+        .last_resume_ms
+        .map(|at| at.saturating_add(RESUME_GRACE_MS))
+        .filter(|&end| end > now);
+
+    let next_at = [
+        pending_lid_due,
+        held_due,
+        core.startup_suspend_at_ms,
+        core.suspend_confirm_at_ms,
+        core.fix_at_ms,
+        core.retry_at_ms,
+        core.failed_display_at_ms,
+        resume_grace_due,
+        Some(display_due),
+        Some(config_due),
+        session_due,
+        state_dir_due,
+        Some(heartbeat_due),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or_else(|| now.saturating_add(STATE_HEARTBEAT_MS));
+
+    next_at.saturating_sub(now).clamp(10, STATE_HEARTBEAT_MS)
+}
+
+fn next_wakeup_delay_ms(runtime: &Runtime, now: u64) -> u64 {
+    compute_wakeup_delay_ms(
+        now,
+        &runtime.core,
+        runtime.held,
+        runtime.pending_lid,
+        display_check_interval_ms(runtime, now),
+        config_check_interval_ms(runtime, now),
+        runtime.last_display_check_ms,
+        runtime.last_config_check_ms,
+        runtime.session.conn().is_some(),
+        runtime.last_session_attempt_ms,
+        runtime
+            .state_path
+            .parent()
+            .map(Path::exists)
+            .unwrap_or(false),
+        runtime.last_state_dir_attempt_ms,
+        runtime.last_state_write_ms,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_dark_backs_off_to_thirty_seconds() {
+        let now = 100_000;
+        let mut core = PowerCore::new(Config::default(), now);
+        core.screen_lit = false;
+        core.power_save_mode = Some(3);
+        let delay = compute_wakeup_delay_ms(
+            now,
+            &core,
+            None,
+            None,
+            DISPLAY_CHECK_IDLE_DARK_MS,
+            CONFIG_CHECK_IDLE_DARK_MS,
+            now,
+            now,
+            true,
+            now,
+            true,
+            now,
+            Some(now),
+        );
+        assert_eq!(delay, 30_000);
+    }
+
+    #[test]
+    fn held_power_key_wakes_for_long_press_and_active_display_check() {
+        let now = 100_000;
+        let core = PowerCore::new(Config::default(), now);
+        let held = Some(HeldPress {
+            at_ms: now - 1_200,
+            screen_lit: true,
+            gnome_action: GnomePowerAction::Nothing,
+            long_fired: false,
+        });
+        let delay = compute_wakeup_delay_ms(
+            now,
+            &core,
+            held,
+            None,
+            DISPLAY_CHECK_ACTIVE_MS,
+            CONFIG_CHECK_AWAKE_MS,
+            now,
+            now,
+            true,
+            now,
+            true,
+            now,
+            Some(now),
+        );
+        assert_eq!(delay, 300);
+    }
+
+    #[test]
+    fn past_resume_grace_does_not_busy_spin() {
+        let now = 100_000;
+        let mut core = PowerCore::new(Config::default(), now);
+        core.last_resume_ms = Some(now - 20_000);
+        let delay = compute_wakeup_delay_ms(
+            now,
+            &core,
+            None,
+            None,
+            DISPLAY_CHECK_IDLE_DARK_MS,
+            CONFIG_CHECK_IDLE_DARK_MS,
+            now,
+            now,
+            true,
+            now,
+            true,
+            now,
+            Some(now),
+        );
+        assert_eq!(delay, 30_000);
+    }
 }

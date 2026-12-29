@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: MIT
- * The lid service runs as the desktop user outside the graphical session.
- * polkit therefore treats its suspend request as non-interactive and requires
- * authentication. Allow only the suspend action for this single-user device;
- * do not grant a general polkit bypass.
+ * The lid/powerd service runs as the desktop user outside the graphical
+ * session. polkit therefore treats its suspend request as non-interactive and
+ * requires authentication. Allow only suspend (including when multiple
+ * sessions such as SSH or GDM exist) for this single-user device; do not grant
+ * a general polkit bypass.
  */
 polkit.addRule(function(action, subject) {
-    if (action.id == "org.freedesktop.login1.suspend" &&
+    if ((action.id == "org.freedesktop.login1.suspend" ||
+         action.id == "org.freedesktop.login1.suspend-multiple-sessions") &&
         subject.user == "user") {
         return polkit.Result.YES;
     }

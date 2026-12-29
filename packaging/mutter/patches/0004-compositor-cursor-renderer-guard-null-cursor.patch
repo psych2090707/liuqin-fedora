@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liuqin-fedora-port <liuqin-fedora-port@localhost>
+Date: Mon, 28 Dec 2026 23:36:45 +0800
+Subject: [PATCH 4/4] compositor/cursor-renderer: Guard against NULL cursor
+ during overlay check
+
+Upstream issue: https://gitlab.gnome.org/GNOME/mutter/-/issues/4957
+
+During stylus proximity and cursor-state transitions, a tablet sprite's
+MetaCursorRenderer can temporarily have a NULL ClutterCursor when
+has_overlapping_cursor_overlay_foreach() queries its geometry, causing
+SIGSEGV in meta_cursor_renderer_calculate_rect() ->
+calculate_sprite_geometry() -> clutter_cursor_realize_texture(NULL).
+
+Skip sprites with NULL cursor in has_overlapping_cursor_overlay_foreach()
+and return an empty rect on NULL cursor in
+meta_cursor_renderer_calculate_rect().
+---
+ src/backends/meta-cursor-renderer.c          | 3 +++
+ src/compositor/meta-compositor-view-native.c | 3 +++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/src/backends/meta-cursor-renderer.c b/src/backends/meta-cursor-renderer.c
+index d9c053a..165cceb 100644
+--- a/src/backends/meta-cursor-renderer.c
++++ b/src/backends/meta-cursor-renderer.c
+@@ -486,6 +486,9 @@ meta_cursor_renderer_calculate_rect (MetaCursorRenderer *renderer,
+   graphene_rect_t rect = GRAPHENE_RECT_INIT_ZERO;
+   graphene_point_t hotspot;
+ 
++  if (!cursor)
++    return rect;
++
+   if (!calculate_sprite_geometry (renderer,
+                                   cursor,
+                                   &rect.size,
+diff --git a/src/compositor/meta-compositor-view-native.c b/src/compositor/meta-compositor-view-native.c
+index 340fcdd..aa9a50d 100644
+--- a/src/compositor/meta-compositor-view-native.c
++++ b/src/compositor/meta-compositor-view-native.c
+@@ -231,6 +231,9 @@ has_overlapping_cursor_overlay_foreach (ClutterStage  *stage,
+     return TRUE;
+ 
+   cursor = meta_cursor_renderer_get_cursor (cursor_renderer);
++  if (!cursor)
++    return TRUE;
++
+   cursor_rect = meta_cursor_renderer_calculate_rect (cursor_renderer,
+                                                      cursor);
+ 

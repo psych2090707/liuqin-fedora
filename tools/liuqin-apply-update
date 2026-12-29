@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""On-device non-destructive incremental updater & rollback tool for liuqin Fedora.
+
+Applies a locally prepared `liuqin-update-bundle/1` directly inside a running
+Fedora system without re-partitioning, wiping userdata, or touching /home.
+
+Usage:
+  sudo liuqin-apply-update --bundle /path/to/prepared-update --check
+  sudo liuqin-apply-update --bundle /path/to/prepared-update --dry-run
+  sudo liuqin-apply-update --bundle /path/to/prepared-update --apply [--update-recovery] [--also-update-boot-b]
+  sudo liuqin-apply-update --rollback /var/lib/liuqin-updates/<update-id>/backup
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+BOOT_PARTITION_BYTES = 201326592
+RECOVERY_PARTITION_BYTES = 104857600
+RPM_MAGIC = b'\xed\xab\xee\xdb'
+BLKROSET = 0x125D
+BLKROGET = 0x125E
+
+FORBIDDEN_OVERLAY_EXACT = frozenset({
+    'home', 'etc/shadow', 'etc/shadow-', 'etc/gshadow', 'etc/gshadow-',
+    'etc/passwd', 'etc/passwd-', 'etc/group', 'etc/group-', 'etc/fstab',
+    'etc/machine-id', 'etc/liuqin-slpi-disabled',
+    'var/lib/liuqin-private', 'var/lib/liuqin-sensors',
+})
+FORBIDDEN_OVERLAY_PREFIXES = (
+    'home/', 'var/lib/liuqin-private/', 'var/lib/liuqin-sensors/',
+)
+
+
+def sha256_file(path: Path) -> str:
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def safe_rel(name: str) -> str:
+    cleaned = name.removeprefix('./').rstrip('/')
+    p = PurePosixPath(cleaned)
+    if p.is_absolute() or any(part == '..' for part in p.parts):
+        raise RuntimeError('unsafe archive path: ' + name)
+    return cleaned
+
+
+def boot_header_version(path: Path) -> int:
+    hdr = path.read_bytes()[:64]
+    if len(hdr) < 64 or hdr[:8] != b'ANDROID!':
+        raise RuntimeError(f'{path}: not a valid Android boot image')
+    return struct.unpack_from('<I', hdr, 40)[0]
+
+
+def verify_device_identity(skip: bool) -> None:
+    if skip:
+        return
+    compat = Path('/proc/device-tree/compatible')
+    if not compat.is_file() or b'xiaomi,liuqin' not in compat.read_bytes():
+        raise RuntimeError('this device is not Xiaomi Pad 6 Pro (xiaomi,liuqin); refusing to continue')
+
+
+def validate_bundle(bundle: Path) -> dict:
+    manifest_path = bundle / 'update-bundle.json'
+    if not manifest_path.is_file():
+        raise RuntimeError('update-bundle.json missing in ' + str(bundle))
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    if manifest.get('format') != 'liuqin-update-bundle/1' or manifest.get('device') != 'liuqin':
+        raise RuntimeError('unsupported update bundle format')
+    if manifest.get('requires_local_preparation'):
+        raise RuntimeError('update bundle still requires local firmware preparation')
+    comps = manifest.get('components', {})
+    files = manifest.get('files', {})
+    if 'boot' in comps and 'kernel_modules' not in comps:
+        raise RuntimeError('boot update requires paired kernel_modules')
+    for name, expected in files.items():
+        if '/' in name or name in ('', '.', '..'):
+            raise RuntimeError('invalid filename in manifest: ' + name)
+        p = bundle / name
+        if not p.is_file() or sha256_file(p) != expected:
+            raise RuntimeError('checksum mismatch: ' + name)
+    if 'boot' in comps:
+        boot_p = bundle / comps['boot']
+        if boot_header_version(boot_p) != 2:
+            raise RuntimeError('Fedora boot.img must be Android header v2')
+        if boot_p.stat().st_size > BOOT_PARTITION_BYTES:
+            raise RuntimeError('boot.img exceeds 192 MiB boot partition')
+    if 'kernel_modules' in comps:
+        krel = manifest.get('kernel_release')
+        if not krel or '/' in krel or '..' in krel:
+            raise RuntimeError('invalid kernel_release in manifest')
+        allowed = {'usr', 'usr/lib', 'usr/lib/modules', f'usr/lib/modules/{krel}'}
+        prefix = f'usr/lib/modules/{krel}/'
+        with tarfile.open(bundle / comps['kernel_modules'], 'r:*') as tf:
+            for m in tf:
+                rel = safe_rel(m.name)
+                if not rel or rel in allowed:
+                    continue
+                if not rel.startswith(prefix):
+                    raise RuntimeError('modules archive escapes module directory: ' + m.name)
+    if 'rootfs_overlay' in comps:
+        with tarfile.open(bundle / comps['rootfs_overlay'], 'r:*') as tf:
+            for m in tf:
+                rel = safe_rel(m.name)
+                if not rel:
+                    continue
+                if rel in FORBIDDEN_OVERLAY_EXACT or rel.startswith(FORBIDDEN_OVERLAY_PREFIXES):
+                    raise RuntimeError('overlay touches protected path: ' + m.name)
+    if 'rpm_updates' in comps:
+        rpm_count = 0
+        with tarfile.open(bundle / comps['rpm_updates'], 'r:*') as tf:
+            for m in tf:
+                rel = safe_rel(m.name)
+                if not rel:
+                    continue
+                if m.isdir():
+                    if rel != 'rpms':
+                        raise RuntimeError('unexpected directory in rpm-updates archive: ' + m.name)
+                    continue
+                if not m.isreg():
+                    raise RuntimeError('rpm-updates archive must contain only regular .rpm files: ' + m.name)
+                parts = rel.split('/')
+                if len(parts) > 2 or (len(parts) == 2 and parts[0] != 'rpms'):
+                    raise RuntimeError('unexpected path in rpm-updates archive: ' + m.name)
+                base = parts[-1]
+                if not base.endswith('.rpm') or base.lower().startswith('liuqin-firmware'):
+                    raise RuntimeError('forbidden or non-RPM member in rpm-updates archive: ' + m.name)
+                fh = tf.extractfile(m)
+                if (fh.read(4) if fh is not None else b'') != RPM_MAGIC:
+                    raise RuntimeError('invalid RPM magic in rpm-updates archive: ' + m.name)
+                rpm_count += 1
+        if rpm_count == 0:
+            raise RuntimeError('rpm-updates archive contains no .rpm packages')
+    if 'recovery_fixed' in comps:
+        rec = bundle / comps['recovery_fixed']
+        if rec.stat().st_size != RECOVERY_PARTITION_BYTES:
+            raise RuntimeError('recovery-fixed.img must be exactly 100 MiB')
+    return manifest
+
+
+def _set_blkro(dev: Path, readonly: bool) -> bool | None:
+    try:
+        fd = os.open(str(dev), os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        buf = bytearray(4)
+        fcntl.ioctl(fd, BLKROGET, buf, True)
+        prev = bool(struct.unpack('<I', buf)[0])
+        val = struct.pack('<I', 1 if readonly else 0)
+        fcntl.ioctl(fd, BLKROSET, val)
+        return prev
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _parent_disk(dev: Path) -> Path | None:
+    try:
+        real = dev.resolve()
+    except OSError:
+        return None
+    m = re.fullmatch(r'(sd[a-z]+)\d+', real.name)
+    if m:
+        p = real.parent / m.group(1)
+        if p.exists():
+            return p
+    return None
+
+
+def read_partition(dev: Path) -> bytes:
+    with dev.open('rb') as f:
+        return f.read()
+
+
+def write_partition_verified(dev: Path, payload: bytes, pad_to: int) -> str:
+    if len(payload) > pad_to:
+        raise RuntimeError(f'{dev}: payload ({len(payload)} B) exceeds target size ({pad_to} B)')
+    full = payload + b'\0' * (pad_to - len(payload))
+    expected = sha256_bytes(full)
+    real = dev.resolve() if dev.exists() else dev
+    parent = _parent_disk(real) if real.exists() else None
+    prev_parent = _set_blkro(parent, False) if parent else None
+    prev_ro = _set_blkro(real, False)
+    try:
+        with real.open('r+b' if real.exists() else 'wb', buffering=0) as f:
+            f.seek(0)
+            mv = memoryview(full)
+            chunk = 4 * 1024 * 1024
+            for off in range(0, len(full), chunk):
+                f.write(mv[off:off + chunk])
+            f.flush()
+            os.fsync(f.fileno())
+    finally:
+        if prev_ro:
+            _set_blkro(real, True)
+        if parent and prev_parent:
+            _set_blkro(parent, True)
+    actual = sha256_bytes(read_partition(real)[:pad_to])
+    if actual != expected:
+        raise RuntimeError(f'readback verification FAILED for {dev} (expected {expected}, got {actual})')
+    return expected
+
+
+def active_slot_from_cmdline() -> str:
+    try:
+        text = Path('/proc/cmdline').read_text(encoding='utf-8')
+        for tok in text.split():
+            if tok.startswith('androidboot.slot_suffix=_'):
+                slot = tok.split('_')[-1]
+                if slot in ('a', 'b'):
+                    return slot
+    except OSError:
+        pass
+    return 'a'
+
+
+def update_dual_boot_store(store: Path, boot_src: Path, boot_sha: str, backup_dir: Path) -> None:
+    reg_path = store / 'registry.json'
+    if not reg_path.is_file():
+        raise RuntimeError('dual-boot store missing registry.json: ' + str(store))
+    reg = json.loads(reg_path.read_text(encoding='utf-8'))
+    hyperos = next((s for s in reg.get('systems', []) if s.get('id') == 'hyperos'), None)
+    if hyperos is not None:
+        h_path = store / hyperos['image']
+        if not h_path.is_file() or sha256_file(h_path) != hyperos['boot_sha256']:
+            raise RuntimeError('existing HyperOS image in LIUQIN_BOOT failed integrity check')
+
+    bkp_store = backup_dir / 'linux_boot'
+    bkp_store.mkdir(parents=True, exist_ok=True)
+    for rel in ('systems/fedora/boot.img', 'registry.json', 'SHA256SUMS'):
+        src = store / rel
+        if src.is_file():
+            dst = bkp_store / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+    fed_dst = store / 'systems/fedora/boot.img'
+    fed_dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = fed_dst.with_name('boot.img.tmp')
+    shutil.copy2(boot_src, tmp)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, fed_dst)
+    if sha256_file(fed_dst) != boot_sha:
+        raise RuntimeError('readback sha256 mismatch on LIUQIN_BOOT/systems/fedora/boot.img')
+
+    boot_bytes = fed_dst.stat().st_size
+    systems = [s for s in reg.get('systems', []) if s.get('id') != 'fedora']
+    systems.insert(0, {
+        'id': 'fedora',
+        'name': 'Fedora 45',
+        'type': 'linux',
+        'partition': 'linux_root',
+        'filesystem': 'ext4',
+        'image': 'systems/fedora/boot.img',
+        'boot_sha256': boot_sha,
+        'boot_bytes': boot_bytes,
+        'header_version': 2,
+    })
+    reg['systems'] = systems
+    reg_tmp = reg_path.with_name('registry.json.tmp')
+    reg_tmp.write_text(json.dumps(reg, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    os.replace(reg_tmp, reg_path)
+
+    sums = ''.join(f"{s['boot_sha256']}  {s['image']}\n" for s in reg['systems'])
+    sums_tmp = (store / 'SHA256SUMS').with_name('SHA256SUMS.tmp')
+    sums_tmp.write_text(sums, encoding='utf-8')
+    os.replace(sums_tmp, store / 'SHA256SUMS')
+
+    if hyperos is not None and sha256_file(store / hyperos['image']) != hyperos['boot_sha256']:
+        raise RuntimeError('HyperOS image integrity changed unexpectedly')
+
+
+def cmd_rollback(args) -> None:
+    verify_device_identity(args.skip_device_check)
+    bkp = args.rollback.expanduser().resolve()
+    manifest_path = bkp / 'backup-manifest.json'
+    if not manifest_path.is_file():
+        raise RuntimeError('backup-manifest.json not found in ' + str(bkp))
+    meta = json.loads(manifest_path.read_text(encoding='utf-8'))
+    if meta.get('format') != 'liuqin-device-update-backup/1':
+        raise RuntimeError('unsupported backup manifest format')
+
+    # Verify all backup files first before restoring anything
+    for part, info in meta.get('partitions', {}).items():
+        img = bkp / info['file']
+        if not img.is_file() or sha256_file(img) != info['sha256']:
+            raise RuntimeError('backup image corrupted: ' + info['file'])
+
+    root = args.root.expanduser().resolve()
+    ovl_bkp = bkp / 'overlay'
+    if ovl_bkp.is_dir():
+        for src in ovl_bkp.rglob('*'):
+            if src.is_dir():
+                continue
+            rel = src.relative_to(ovl_bkp)
+            dst = root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+    if meta.get('boot_store') and (bkp / 'linux_boot').is_dir():
+        store = Path(args.boot_store) if args.boot_store else Path(meta['boot_store'])
+        for rel in ('systems/fedora/boot.img', 'registry.json', 'SHA256SUMS'):
+            src = bkp / 'linux_boot' / rel
+            if src.is_file():
+                dst = store / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+
+    dev_map = {
+        'boot_a': args.boot_a_dev,
+        'boot_b': args.boot_b_dev,
+        'recovery_a': args.recovery_a_dev,
+    }
+    for part, info in meta.get('partitions', {}).items():
+        dev = Path(dev_map.get(part) or info['device'])
+        raw = (bkp / info['file']).read_bytes()
+        write_partition_verified(dev, raw, len(raw))
+        print(f'Restored {part} ({dev}) sha256={info["sha256"][:16]}...')
+    if (bkp / 'rpm-before.tsv').is_file():
+        print(f'NOTE: RPM upgrades are not auto-downgraded by --rollback; pre-update package list saved at {bkp / "rpm-before.tsv"}')
+    print('Rollback verified and complete.')
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--bundle', type=Path, help='prepared incremental update bundle directory')
+    p.add_argument('--check', action='store_true', help='verify bundle only; no writes')
+    p.add_argument('--dry-run', action='store_true', help='print planned writes without modifying anything')
+    p.add_argument('--apply', action='store_true', help='apply incremental update in-place')
+    p.add_argument('--rollback', type=Path, metavar='BACKUP_DIR',
+                   help='restore partitions, LIUQIN_BOOT and overlay files from a backup directory')
+    p.add_argument('--update-recovery', action='store_true',
+                   help='also flash recovery-fixed.img to recovery_a (dual-boot only)')
+    p.add_argument('--also-update-boot-b', action='store_true',
+                   help='also update boot_b (default keeps boot_b untouched for rollback)')
+    p.add_argument('--force-boot-a', action='store_true',
+                   help='overwrite boot_a even if it currently holds Android HyperOS')
+    # Overridable paths for isolated offline testing
+    p.add_argument('--root', type=Path, default=Path('/'))
+    p.add_argument('--boot-a-dev', type=Path, default=Path('/dev/disk/by-partlabel/boot_a'))
+    p.add_argument('--boot-b-dev', type=Path, default=Path('/dev/disk/by-partlabel/boot_b'))
+    p.add_argument('--recovery-a-dev', type=Path, default=Path('/dev/disk/by-partlabel/recovery_a'))
+    p.add_argument('--boot-store', type=Path, help='mounted LIUQIN_BOOT directory (auto-detected if omitted)')
+    p.add_argument('--boot-size', type=int, default=BOOT_PARTITION_BYTES)
+    p.add_argument('--rpm-cmd', default='rpm', help=argparse.SUPPRESS)
+    p.add_argument('--skip-device-check', action='store_true', help=argparse.SUPPRESS)
+    args = p.parse_args(argv)
+
+    if args.rollback is not None:
+        cmd_rollback(args)
+        return
+    if args.bundle is None:
+        p.error('--bundle is required (or use --rollback BACKUP_DIR)')
+
+    bundle = args.bundle.expanduser().resolve()
+    manifest = validate_bundle(bundle)
+    comps = manifest['components']
+    update_id = manifest['update_id']
+
+    if args.update_recovery and 'recovery_fixed' not in comps:
+        p.error('--update-recovery requires recovery-fixed.img in the prepared update bundle')
+
+    if args.check or not (args.dry_run or args.apply):
+        print(f'Incremental update {update_id} verified (no writes performed):')
+        print(f'  summary: {manifest.get("summary", "")}')
+        print(f'  kernel_release: {manifest.get("kernel_release")}')
+        print(f'  components: {", ".join(sorted(comps))}')
+        return
+
+    verify_device_identity(args.skip_device_check)
+    root = args.root.expanduser().resolve()
+    boot_store = args.boot_store.expanduser().resolve() if args.boot_store else None
+    temp_mount = None
+    store_dev_unlocked = None
+    store_prev_ro = None
+    if boot_store is None and Path('/dev/disk/by-label/LIUQIN_BOOT').exists():
+        store_dev_unlocked = Path('/dev/disk/by-label/LIUQIN_BOOT').resolve()
+        if args.apply:
+            store_prev_ro = _set_blkro(store_dev_unlocked, False)
+        temp_mount = Path(tempfile.mkdtemp(prefix='liuqin-boot-store-'))
+        mount_opts = ['-o', 'rw'] if args.apply else ['-o', 'ro']
+        subprocess.run(['mount', *mount_opts, str(store_dev_unlocked), str(temp_mount)], check=True)
+        boot_store = temp_mount
+
+    try:
+        layout = 'dual-boot' if (boot_store and (boot_store / 'registry.json').is_file()) else 'linux-only'
+        slot = active_slot_from_cmdline()
+        target_boot_dev = args.boot_a_dev if (layout == 'dual-boot' or slot == 'a') else args.boot_b_dev
+        target_boot_name = 'boot_a' if target_boot_dev == args.boot_a_dev else 'boot_b'
+
+        if args.dry_run:
+            print(f'DRY-RUN on-device incremental update {update_id} (layout={layout}, slot={slot}):')
+            if 'kernel_modules' in comps:
+                print(f'  would extract /usr/lib/modules/{manifest["kernel_release"]} under {root}')
+            if 'rpm_updates' in comps:
+                pkgs = manifest.get('rpm_packages', [])
+                print(f'  would install {len(pkgs) or "packaged"} RPM(s) via {args.rpm_cmd} -Uvh --nosignature' +
+                      (f': {", ".join(pkgs)}' if pkgs else ''))
+            if 'rootfs_overlay' in comps:
+                print(f'  would back up overwritten files and apply rootfs-overlay.tar.gz under {root}')
+            if 'boot' in comps:
+                if layout == 'dual-boot':
+                    print(f'  would update {boot_store}/systems/fedora/boot.img + registry.json + SHA256SUMS')
+                print(f'  would back up and write {target_boot_name} ({target_boot_dev}) with readback verification')
+                if args.also_update_boot_b and target_boot_name != 'boot_b':
+                    print(f'  would also write boot_b ({args.boot_b_dev}) with readback verification')
+            if args.update_recovery and layout == 'dual-boot':
+                print(f'  would back up and write recovery_a ({args.recovery_a_dev}) with readback verification')
+            print('DRY-RUN COMPLETE: nothing written.')
+            return
+
+        if not args.skip_device_check and os.geteuid() != 0:
+            raise RuntimeError('root privileges required for --apply (use sudo)')
+
+        state_dir = root / 'var/lib/liuqin-updates' / update_id
+        backup_dir = state_dir / 'backup'
+        if backup_dir.exists():
+            raise RuntimeError('backup directory already exists for this update_id: ' + str(backup_dir))
+        backup_dir.mkdir(parents=True)
+        backup_meta = {
+            'format': 'liuqin-device-update-backup/1',
+            'update_id': update_id,
+            'layout': layout,
+            'boot_store': str(boot_store) if boot_store else None,
+            'partitions': {},
+        }
+
+        # 1. Back up target block devices before any modification
+        parts_to_write = []
+        if 'boot' in comps:
+            boot_bytes_data = (bundle / comps['boot']).read_bytes()
+            write_primary = True
+            if layout == 'dual-boot' and target_boot_dev.exists():
+                cur_ver = boot_header_version(target_boot_dev)
+                if cur_ver != 2 and not args.force_boot_a:
+                    write_primary = False
+                    print(f'NOTE: {target_boot_name} currently holds header v{cur_ver} (HyperOS); '
+                          'leaving it untouched while updating LIUQIN_BOOT Fedora image.')
+            if write_primary:
+                parts_to_write.append((target_boot_name, target_boot_dev, boot_bytes_data, args.boot_size))
+            if args.also_update_boot_b and target_boot_name != 'boot_b':
+                parts_to_write.append(('boot_b', args.boot_b_dev, boot_bytes_data, args.boot_size))
+        if args.update_recovery and layout == 'dual-boot':
+            rec_data = (bundle / comps['recovery_fixed']).read_bytes()
+            parts_to_write.append(('recovery_a', args.recovery_a_dev, rec_data, RECOVERY_PARTITION_BYTES))
+
+        for part_name, dev_path, _, _ in parts_to_write:
+            raw = read_partition(dev_path)
+            bkp_file = backup_dir / f'{part_name}.img'
+            bkp_file.write_bytes(raw)
+            backup_meta['partitions'][part_name] = {
+                'device': str(dev_path),
+                'file': bkp_file.name,
+                'bytes': len(raw),
+                'sha256': sha256_bytes(raw),
+            }
+
+        # 2. Extract paired kernel modules (keeping previous release intact)
+        if 'kernel_modules' in comps:
+            krel = manifest['kernel_release']
+            mod_dir = root / 'usr/lib/modules' / krel
+            if mod_dir.exists():
+                shutil.move(str(mod_dir), str(backup_dir / f'modules-{krel}'))
+            with tarfile.open(bundle / comps['kernel_modules'], 'r:*') as tf:
+                if hasattr(tarfile, 'data_filter'):
+                    tf.extractall(root, filter='data')
+                else:
+                    tf.extractall(root)
+            print(f'Installed kernel modules for {krel}')
+
+        # 2.5. Install optional RPM updates (before rootfs_overlay so overlay versionlock/configs take final effect)
+        if 'rpm_updates' in comps:
+            rpm_stage = state_dir / 'rpms'
+            rpm_stage.mkdir(parents=True, exist_ok=True)
+            rpm_files = []
+            with tarfile.open(bundle / comps['rpm_updates'], 'r:*') as tf:
+                for m in tf:
+                    rel = safe_rel(m.name)
+                    if not rel or m.isdir():
+                        continue
+                    dst = rpm_stage / PurePosixPath(rel).name
+                    fh = tf.extractfile(m)
+                    assert fh is not None
+                    dst.write_bytes(fh.read())
+                    rpm_files.append(str(dst))
+            rpm_files.sort()
+            rpm_base = [args.rpm_cmd]
+            if root != Path('/') and args.rpm_cmd == 'rpm':
+                rpm_base += ['--root', str(root)]
+            qa = subprocess.run([*rpm_base, '-qa', '--qf', '%{NAME}\t%{NEVRA}\n'],
+                                capture_output=True, text=True, check=False)
+            if qa.returncode == 0 and qa.stdout:
+                (backup_dir / 'rpm-before.tsv').write_text(qa.stdout, encoding='utf-8')
+            subprocess.run([*rpm_base, '-Uvh', '--nosignature', *rpm_files], check=True)
+            print(f'Installed {len(rpm_files)} RPM package(s)')
+
+        # 3. Apply optional rootfs overlay (with per-file backup)
+        if 'rootfs_overlay' in comps:
+            ovl_bkp = backup_dir / 'overlay'
+            ovl_bkp.mkdir(parents=True, exist_ok=True)
+            touched_dconf = False
+            with tarfile.open(bundle / comps['rootfs_overlay'], 'r:*') as tf:
+                members = tf.getmembers()
+                for m in members:
+                    rel = safe_rel(m.name)
+                    if not rel:
+                        continue
+                    if rel.startswith('etc/dconf/db/local.d/'):
+                        touched_dconf = True
+                    target = root / rel
+                    if target.is_file() or target.is_symlink():
+                        dst = ovl_bkp / rel
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(target, dst, follow_symlinks=False)
+                if hasattr(tarfile, 'data_filter'):
+                    tf.extractall(root, filter='data')
+                else:
+                    tf.extractall(root)
+            if root == Path('/') and touched_dconf and shutil.which('dconf'):
+                subprocess.run(['dconf', 'update'], check=False)
+            print('Applied rootfs overlay (backups saved)')
+
+        if root == Path('/') and (root / 'usr/lib/systemd/system-preset/90-liuqin-rtc-backlight.preset').is_file():
+            if shutil.which('systemctl'):
+                subprocess.run(['systemctl', 'daemon-reload'], check=False)
+                subprocess.run(['systemctl', 'preset',
+                                'liuqin-rtc-restore.service',
+                                'liuqin-rtc-save.timer',
+                                'liuqin-backlight-restore.service'], check=False)
+
+        # 4. Update dual-boot store (LIUQIN_BOOT)
+        if layout == 'dual-boot' and 'boot' in comps:
+            update_dual_boot_store(boot_store, bundle / comps['boot'],
+                                   manifest['files'][comps['boot']], backup_dir)
+            print('Updated LIUQIN_BOOT Fedora image + registry.json + SHA256SUMS (HyperOS untouched)')
+
+        (backup_dir / 'backup-manifest.json').write_text(
+            json.dumps(backup_meta, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+
+        # 5. Write and readback-verify partitions
+        written = {}
+        for part_name, dev_path, payload, pad_to in parts_to_write:
+            digest = write_partition_verified(dev_path, payload, pad_to)
+            written[part_name] = digest
+            print(f'Updated & verified {part_name} ({dev_path}) sha256={digest[:16]}...')
+
+        receipt = {
+            'format': 'liuqin-update-receipt/1',
+            'update_id': update_id,
+            'layout': layout,
+            'kernel_release': manifest.get('kernel_release'),
+            'kernel_build_id': manifest.get('kernel_build_id'),
+            'written_partitions': written,
+            'backup_dir': str(backup_dir),
+        }
+        (state_dir / 'receipt.json').write_text(
+            json.dumps(receipt, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        print(f'Incremental update {update_id} applied. Reboot to activate.')
+        print(f'Rollback command: sudo liuqin-apply-update --rollback {backup_dir}')
+    finally:
+        if temp_mount is not None:
+            subprocess.run(['umount', str(temp_mount)], check=False)
+            temp_mount.rmdir()
+        if store_dev_unlocked is not None and store_prev_ro:
+            _set_blkro(store_dev_unlocked, True)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as err:
+        sys.exit(f'liuqin-apply-update stopped: {err}')

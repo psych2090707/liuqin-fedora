@@ -1,0 +1,142 @@
+net: qrtr: deliver early peer HELLO once the local HELLO is sent
+
+At initial registration the peer can send a HELLO before the host
+worker runs. The name service then tries to announce local servers,
+hits the hello_sent gate with -EAGAIN and receives the same HELLO
+again when the worker replays it. MHI restart has the same race and
+can also retain the previous link's receive flag.
+
+Arm the handoff before publishing the endpoint and before enabling
+MHI downlink buffers on restart. Give an early HELLO to the existing
+worker and let a late one go directly to the name service. The host
+sends without waiting for the peer. Non-HELLO packets, M3 resume and
+the normal TX gate are unchanged. Keep transient retries and report
+real transmission failures.
+
+diff --git a/net/qrtr/af_qrtr.c b/net/qrtr/af_qrtr.c
+index 45cb8e8..c950829 100644
+--- a/net/qrtr/af_qrtr.c
++++ b/net/qrtr/af_qrtr.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2015, Sony Mobile Communications Inc.
+  * Copyright (c) 2013, The Linux Foundation. All rights reserved.
+  */
++#include <linux/atomic.h>
+ #include <linux/module.h>
+ #include <linux/netlink.h>
+ #include <linux/qrtr.h>
+@@ -113,6 +114,9 @@ static DEFINE_MUTEX(qrtr_node_lock);
+ /* local port allocation management */
+ static DEFINE_XARRAY_ALLOC(qrtr_ports);
+ 
++#define QRTR_HELLO_RCVD		BIT(0)
++#define QRTR_HELLO_DEFER	BIT(1)
++
+ /**
+  * struct qrtr_node - endpoint node
+  * @ep_lock: lock for endpoint management and callbacks
+@@ -122,7 +126,7 @@ static DEFINE_XARRAY_ALLOC(qrtr_ports);
+  * @qrtr_tx_flow: xarray of qrtr_tx_flow, keyed by node << 32 | port
+  * @qrtr_tx_lock: lock for qrtr_tx_flow inserts
+  * @hello_sent: hello packet send successful
+- * @hello_rcvd: remote has sent a hello packet
++ * @hello_state: received HELLO and handoff to the local name service
+  * @rx_queue: receive queue
+  * @item: list item for broadcast list
+  * @say_hello: delayed work for sending hello packet
+@@ -137,7 +141,7 @@ struct qrtr_node {
+ 	struct mutex qrtr_tx_lock; /* for qrtr_tx_flow */
+ 
+ 	bool hello_sent;
+-	bool hello_rcvd;
++	atomic_t hello_state;
+ 
+ 	struct sk_buff_head rx_queue;
+ 	struct list_head item;
+@@ -544,8 +548,16 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
+ 	}
+ 
+ 	if (cb->type == QRTR_TYPE_HELLO) {
+-		/* Pairs with smp_load_acquire() in qrtr_hello_work() */
+-		smp_store_release(&node->hello_rcvd, true);
++		/*
++		 * The name service cannot advertise before our HELLO.
++		 * If the worker still owns delivery, let it replay the
++		 * peer's HELLO instead of notifying twice.
++		 */
++		if (atomic_fetch_or(QRTR_HELLO_RCVD, &node->hello_state) &
++		    QRTR_HELLO_DEFER) {
++			consume_skb(skb);
++			return 0;
++		}
+ 	}
+ 
+ 	if (cb->type == QRTR_TYPE_RESUME_TX) {
+@@ -629,13 +641,23 @@ static void qrtr_hello_work(struct work_struct *work)
+ 			goto retry;
+ 
+ 		pkt->cmd = cpu_to_le32(QRTR_TYPE_HELLO);
+-		to.sq_node = node->nid;
+-		if (qrtr_node_enqueue(node, skb, QRTR_TYPE_HELLO, &from, &to))
++		to.sq_node = READ_ONCE(node->nid);
++		rc = qrtr_node_enqueue(node, skb, QRTR_TYPE_HELLO, &from, &to);
++		if (rc) {
++			/* qrtr_node_enqueue() schedules a retry for -EAGAIN. */
++			if (rc != -EAGAIN)
++				pr_err_ratelimited("qrtr: HELLO to %u failed: %d\n",
++						   to.sq_node, rc);
+ 			goto out;
++		}
+ 	}
+ 
+-	/* Pairs with smp_store_release() in qrtr_endpoint_post() */
+-	if (!smp_load_acquire(&node->hello_rcvd))
++	/*
++	 * Test for an early HELLO and hand late ones back to the receive
++	 * path in a single operation. Keep RCVD across local queue retries.
++	 */
++	if (!(atomic_fetch_andnot(QRTR_HELLO_DEFER, &node->hello_state) &
++	      QRTR_HELLO_RCVD))
+ 		goto out;
+ 
+ 	skb = qrtr_alloc_ctrl_packet(&pkt, GFP_KERNEL);
+@@ -665,8 +687,11 @@ void qrtr_endpoint_hello(struct qrtr_endpoint *ep)
+ {
+ 	struct qrtr_node *node = ep->node;
+ 
++	/* Drain any retry from the previous link before arming this one. */
++	cancel_delayed_work_sync(&node->say_hello);
+ 	mutex_lock(&node->ep_lock);
+ 	node->hello_sent = false;
++	atomic_set(&node->hello_state, QRTR_HELLO_DEFER);
+ 	mutex_unlock(&node->ep_lock);
+ 
+ 	schedule_delayed_work(&node->say_hello, 0);
+@@ -699,6 +724,7 @@ int qrtr_endpoint_register(struct qrtr_endpoint *ep, unsigned int nid)
+ 	node->ep = ep;
+ 
+ 	node->hello_sent = false;
++	atomic_set(&node->hello_state, QRTR_HELLO_DEFER);
+ 	INIT_DELAYED_WORK(&node->say_hello, qrtr_hello_work);
+ 
+ 	xa_init(&node->qrtr_tx_flow);
+diff --git a/net/qrtr/mhi.c b/net/qrtr/mhi.c
+index 1040c3c..d8c89a2 100644
+--- a/net/qrtr/mhi.c
++++ b/net/qrtr/mhi.c
+@@ -202,13 +202,10 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
+ 		return rc;
+ 	}
+ 
+-	rc = qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);
+-	if (rc)
+-		return rc;
+-
++	/* Arm the new handshake before a downlink callback can run. */
+ 	qrtr_endpoint_hello(&qdev->ep);
+ 
+-	return 0;
++	return qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);
+ }
+ 
+ static const struct dev_pm_ops qcom_mhi_qrtr_pm_ops = {

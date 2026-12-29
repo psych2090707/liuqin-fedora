@@ -31,7 +31,7 @@ liuqin 的 `NVTCapacitivePen` 提供内置数位板条目。GNOME 使用内置�
 沿用自己的方向矩阵。数据条目面向本项目设备，匹配 SPI、零厂商/产品 ID 和精确输入设备名。
 
 用 [Fedora 2.19.0-2.fc45 源 RPM](https://kojipkgs.fedoraproject.org/packages/libwacom/2.19.0/2.fc45/src/libwacom-2.19.0-2.fc45.src.rpm)
-的 spec 和原始源码。在 spec 的 `Source0` 后声明补丁，保留 `%autosetup -S git`，
+的 spec 和原始源码（2026-12-28 已验证同一补丁对 F45 正式版 [2.20.1-1.fc45 源 RPM](https://kojipkgs.fedoraproject.org/packages/libwacom/2.20.1/1.fc45/src/libwacom-2.20.1-1.fc45.src.rpm) 零偏移直接适用，已构建并通过 `%meson_test` 得到 `2.20.1-1.fc45.liuqin1`）。在 spec 的 `Source0` 后声明补丁，保留 `%autosetup -S git`，
 本地 Release 为 `2%{?dist}.liuqin1`。在独立 F45 ARM64 容器中运行
 `dnf builddep` 和 `rpmbuild -bb`。模拟器中的 `%meson_test` 可加 `--timeout-multiplier 6`。
 成对安装同版本的 `libwacom` 和 `libwacom-data`，新 GNOME 会话会载入它们。

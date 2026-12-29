@@ -1,0 +1,54 @@
+phy: snps-eusb2: retry an incomplete repeater exit before reinitializing
+
+The PHY core keeps init_count on a failed exit. The SNPS PHY has already
+released its own clocks and supplies, so remember only the child teardown
+and retry it before taking another child reference.
+
+diff --git a/drivers/phy/phy-snps-eusb2.c b/drivers/phy/phy-snps-eusb2.c
+index ee473b3..594de06 100644
+--- a/drivers/phy/phy-snps-eusb2.c
++++ b/drivers/phy/phy-snps-eusb2.c
+@@ -172,6 +172,7 @@ struct snps_eusb2_hsphy {
+ 	enum phy_mode mode;
+ 
+ 	struct phy *repeater;
++	bool repeater_exit_pending;
+ 
+ 	const struct snps_eusb2_phy_drvdata *data;
+ };
+@@ -457,6 +458,17 @@ static int snps_eusb2_hsphy_init(struct phy *p)
+ 	struct snps_eusb2_hsphy *phy = phy_get_drvdata(p);
+ 	int ret;
+ 
++	/*
++	 * phy_exit() retains the init reference on failure. Finish that
++	 * teardown before phy_init() can skip a partially powered repeater.
++	 */
++	if (phy->repeater_exit_pending) {
++		ret = phy_exit(phy->repeater);
++		if (ret)
++			return ret;
++		phy->repeater_exit_pending = false;
++	}
++
+ 	ret = regulator_bulk_enable(ARRAY_SIZE(phy->vregs), phy->vregs);
+ 	if (ret)
+ 		return ret;
+@@ -496,7 +508,7 @@ static int snps_eusb2_hsphy_init(struct phy *p)
+ disable_clks:
+ 	clk_bulk_disable_unprepare(phy->data->num_clks, phy->clks);
+ exit_repeater:
+-	phy_exit(phy->repeater);
++	phy->repeater_exit_pending = phy_exit(phy->repeater) < 0;
+ disable_vreg:
+ 	regulator_bulk_disable(ARRAY_SIZE(phy->vregs), phy->vregs);
+ 
+@@ -511,7 +523,7 @@ static int snps_eusb2_hsphy_exit(struct phy *p)
+ 
+ 	regulator_bulk_disable(ARRAY_SIZE(phy->vregs), phy->vregs);
+ 
+-	phy_exit(phy->repeater);
++	phy->repeater_exit_pending = phy_exit(phy->repeater) < 0;
+ 
+ 	return 0;
+ }

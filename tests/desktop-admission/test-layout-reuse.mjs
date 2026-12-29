@@ -12,13 +12,19 @@ class Keyboard {
         this.builds = 0;
         this.resets = 0;
         this.popoversClosed = 0;
+        this._noEmoji = false;
+        this._emojiVisible = undefined;
         this._currentPage = {get_children: () => [{cancel: () => this.resets++,
             _hideSubkeys: () => this.popoversClosed++}]};
         this._keyboardController = {toggleDelete: x => assert.equal(x, false)};
         this._suggestions = {clear: () => this.resets++};
     }
+    _shouldShowEmoji() {
+        return !this._noEmoji;
+    }
     _updateLayout() {
         this.builds++;
+        this._emojiVisible = this._shouldShowEmoji();
         this._currentLayout = {};
         this._layers = {default: {}};
     }
@@ -66,6 +72,23 @@ keyboard._updateLayout('us', purposes.PASSWORD);
 assert.equal(keyboard._languagePopup, null, 'language popup closed at boundary');
 assert.notEqual(layoutKey('us', purposes.PIN, purposes),
     layoutKey('us', purposes.PASSWORD, purposes));
+assert.notEqual(layoutKey('us', purposes.NORMAL, purposes, true),
+    layoutKey('us', purposes.NORMAL, purposes, false),
+    'NO_EMOJI changes the layout key');
+keyboard._noEmoji = true;
+keyboard._updateLayout('us', purposes.NORMAL);
+assert.equal(keyboard.builds, 9, 'NO_EMOJI rebuilds instead of reusing emoji layout');
+assert.equal(keyboard._emojiVisible, false, 'NO_EMOJI rebuild updates _emojiVisible');
+keyboard._updateLayout('us', purposes.PASSWORD);
+assert.equal(keyboard.builds, 9, 'repeated NO_EMOJI text fields reuse the no-emoji layout');
+keyboard._emojiVisible = true;
+keyboard._updateLayout('us', purposes.NORMAL);
+assert.equal(keyboard.builds, 10, 'stale _emojiVisible invalidates reuse and resyncs');
+assert.equal(keyboard._emojiVisible, false);
+keyboard._noEmoji = false;
+keyboard._updateLayout('us', purposes.NORMAL);
+assert.equal(keyboard.builds, 11, 'clearing NO_EMOJI rebuilds the emoji layout');
+assert.equal(keyboard._emojiVisible, true);
 restore();
 assert.equal(Keyboard.prototype._updateLayout, originalLayout);
 assert.ok(logs.some(x => x.startsWith('build')));

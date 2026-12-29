@@ -1,0 +1,91 @@
+usb: dwc3: request HS PHY suspend before powering off Liuqin
+
+On Liuqin both SUSPHY and ENBLSLPM stay clear in normal operation.
+The host retention path overrides those quirks before suspending the
+PHY. Device autosuspend and host system suspend without wakeup instead
+power off the PHY and repeater with both bits still clear.
+
+Reuse the host sequence on full suspend after the controller is idle.
+Keep the QSCRATCH L2 event check, the active quirks and the regular
+resume sequence.
+
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+index f4aa6a0..0131539 100644
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -2540,10 +2540,41 @@ assert_reset:
+ 	return ret;
+ }
+ 
+-static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
++static void dwc3_suspend_hsphy(struct dwc3 *dwc)
+ {
+ 	u32 reg;
+ 	int i;
++
++	if (!dwc->dis_u2_susphy_quirk && !dwc->dis_enblslpm_quirk)
++		return;
++
++	for (i = 0; i < dwc->num_usb2_ports; i++) {
++		reg = dwc3_readl(dwc, DWC3_GUSB2PHYCFG(i));
++		reg |= DWC3_GUSB2PHYCFG_ENBLSLPM | DWC3_GUSB2PHYCFG_SUSPHY;
++		dwc3_writel(dwc, DWC3_GUSB2PHYCFG(i), reg);
++	}
++
++	/* Give the USB2 PHY time to suspend. */
++	usleep_range(5000, 6000);
++}
++
++static void dwc3_suspend_core(struct dwc3 *dwc)
++{
++	/*
++	 * Liuqin needs the L2 request before the eUSB2 PHY and repeater
++	 * lose power. Full reinitialization restores the active quirks.
++	 */
++	if (of_machine_is_compatible("xiaomi,liuqin") &&
++	    of_device_is_compatible(dwc->dev->of_node, "qcom,sm8450-dwc3") &&
++	    !pm_runtime_suspended(dwc->dev))
++		dwc3_suspend_hsphy(dwc);
++
++	dwc3_core_exit(dwc);
++}
++
++static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
++{
++	int i;
+ 	int ret;
+ 
+ 	if (!pm_runtime_suspended(dwc->dev) && !PMSG_IS_AUTO(msg)) {
+@@ -2567,29 +2598,16 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
+ 		if (ret)
+ 			return ret;
+ 		synchronize_irq(dwc->irq_gadget);
+-		dwc3_core_exit(dwc);
++		dwc3_suspend_core(dwc);
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_HOST:
+ 		if (!PMSG_IS_AUTO(msg) &&
+ 		    (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit)) {
+-			dwc3_core_exit(dwc);
++			dwc3_suspend_core(dwc);
+ 			break;
+ 		}
+ 
+-		/* Let controller to suspend HSPHY before PHY driver suspends */
+-		if (dwc->dis_u2_susphy_quirk ||
+-		    dwc->dis_enblslpm_quirk) {
+-			for (i = 0; i < dwc->num_usb2_ports; i++) {
+-				reg = dwc3_readl(dwc, DWC3_GUSB2PHYCFG(i));
+-				reg |=  DWC3_GUSB2PHYCFG_ENBLSLPM |
+-					DWC3_GUSB2PHYCFG_SUSPHY;
+-				dwc3_writel(dwc, DWC3_GUSB2PHYCFG(i), reg);
+-			}
+-
+-			/* Give some time for USB2 PHY to suspend */
+-			usleep_range(5000, 6000);
+-		}
+-
++		dwc3_suspend_hsphy(dwc);
+ 		for (i = 0; i < dwc->num_usb2_ports; i++)
+ 			phy_pm_runtime_put_sync(dwc->usb2_generic_phy[i]);
+ 		for (i = 0; i < dwc->num_usb3_ports; i++)

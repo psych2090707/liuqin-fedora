@@ -1,0 +1,14 @@
+[Unit]
+Description=Restore saved ktz8866 panel brightness before login
+After=systemd-backlight@backlight:ktz8866-backlight.service
+Before=display-manager.service
+ConditionPathExists=/sys/class/backlight/ktz8866-backlight/brightness
+ConditionKernelCommandLine=!androidboot.mode=charger
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/liuqin/liuqin-backlight-restore --restore-from /var/lib/systemd/backlight
+TimeoutStartSec=5s
+
+[Install]
+WantedBy=multi-user.target

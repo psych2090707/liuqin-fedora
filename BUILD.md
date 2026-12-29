@@ -4,7 +4,7 @@
 
 ## 构建内核
 
-本版采用 kernel.org 的 Linux 7.3.7。使用 `kernel/experiments/linux-7.3.7/build.sh` 并传入 `LIUQIN_731_ADDON="$PWD/kernel/experiments/linux-7.3.7/media-stack"`，按队列重放设备适配、Ubuntu liuqin 增量、`kit-fixes/`（GMU HFI / WCN6855 蓝牙加固）与 `media-stack/`（前后摄 IFE680 硬件 ISP + GT9764 AF + 闪光灯 + Iris2 安全硬编与 DRC 修复 + LPASS 投票顺序），输出 `7.3.7-liuqin-upstream2`。完整镜像与内核 RPM 均传 `--bootargs kernel/experiments/linux-7.3.7/media-stack/bootargs.txt` 与 `--standby-dt`。源码归档摘要在 `kernel/experiments/linux-7.3.7/source.json`，最终配置及 GNU Build ID 随版本提供。
+本版采用 kernel.org 的 Linux 7.3.7。使用 `kernel/experiments/linux-7.3.7/build.sh` 并传入 `LIUQIN_731_ADDON="$PWD/kernel/experiments/linux-7.3.7/media-stack"`，按队列重放设备适配、Ubuntu liuqin 增量、天马/华星触控自动选择（`0037`）、`CONFIG_NFT_FIB_*=m`、`kit-fixes/`（GMU HFI / WCN6855 蓝牙加固）与 `media-stack/`（前后摄 IFE680 硬件 ISP + GT9764 AF + 闪光灯 + Iris2 安全硬编与 DRC 修复 + LPASS 投票顺序），输出 `7.3.7-liuqin-upstream3`。完整镜像与内核 RPM 均传 `--bootargs kernel/experiments/linux-7.3.7/media-stack/bootargs.txt` 与 `--standby-dt`。源码归档摘要在 `kernel/experiments/linux-7.3.7/source.json`，最终配置及 GNU Build ID 随版本提供。
 
 把 Release 附件 `linux-7.3.7.tar.xz` 放到 `out/kernel-stable-upgrade/downloads/`。内核编译使用无空格的独立工作目录。
 
@@ -18,13 +18,13 @@
 
 ## 构建用户空间
 
-`mkosi/` 默认使用 Fedora 45 / GNOME；基础账户默认 `user`。完整镜像由 `scripts/build-image.sh` 注入内核/设备包、相机 EEPROM 校准覆盖层、Showtime `liuqin-video` 包装器、预编 `libadwaita` flush 补丁包及 `/etc/dnf/versionlock.toml`，公开默认值通过 `--public-image --user user` 选择。
+`mkosi/` 默认使用 Fedora 45 / GNOME；基础账户默认 `user`。完整镜像由 `scripts/build-image.sh` 注入内核/设备包（含 `liuqin-audio 0.6.4-1` 与 `liuqin-device-support 0.6.0-9`）、相机 EEPROM 校准覆盖层、Showtime `liuqin-video` 包装器、亮度持久化扩展、预编 `libadwaita`/`libwacom 2.20.1`/`mutter 51.2-1.fc45.liuqin1` 补丁包、官方 `gnome-shell 51.2` 及 `/etc/dnf/versionlock.toml`，公开默认值通过 `--public-image --user user` 选择。
 
-电源服务先用 `scripts/build-powerd.sh` 构建并运行 24 项状态机测试。设备和移动栈软件包的配方在 `packaging/`，构建入口在 `scripts/`。
+电源服务先用 `scripts/build-powerd.sh` 构建并运行 27 项状态机与调度测试。设备和移动栈软件包的配方在 `packaging/`，构建入口在 `scripts/`。
 
-## 准备公开包
+## 准备公开包（完整从头镜像 + 无损增量包）
 
-发布者先在构建主机生成完整候选并验证，再用 `tools/release/prepare-image.py export --stock-audio DIR --recovery-ram recovery-ram.img` 生成去固件的基础包。导出会移除 rootfs、boot/installer/recovery 三个 ramdisk 中的全部受限厂商固件与原厂扬声器调音，并写入本地恢复配方；小米专有 `dtbo.img`、HyperOS `boot.img` 与私人 AVB 密钥绝不进入公开包。
+发布者先在构建主机生成完整候选并验证，再用 `tools/release/prepare-image.py export --stock-audio DIR --recovery-ram recovery-ram.img` 生成去固件的完整基础包，并用 `tools/release/prepare-image.py export-update` 导出 `liuqin-public-update/1` 无损增量基础包（含 `boot.base.img`、`installer.base.img`、`recovery-ram.base.img`、`kernel-modules.tar.gz`、`rpm-updates.tar.gz`、`rootfs-overlay.tar.gz`）。导出会移除全部受限厂商固件与原厂扬声器调音，并拦截任何 `liuqin-firmware` RPM 与受保护用户路径；小米专有 `dtbo.img`、HyperOS `boot.img` 与私人 AVB 密钥绝不进入公开包。
 
 ## 检查产物
 

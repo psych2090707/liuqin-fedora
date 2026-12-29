@@ -23,7 +23,7 @@
 
 Name:           liuqin-device-support
 Version:        0.6.0
-Release:        7%{?dist}
+Release:        9%{?dist}
 Summary:        Xiaomi Pad 6 Pro (liuqin) system services and helpers
 License:        MIT AND GPL-2.0-only
 URL:            https://github.com/yzddmr6/xiaomipad-6pro-mainline
@@ -48,6 +48,14 @@ Source17:       liuqin-video
 Source18:       liuqin-reboot-recovery
 Source19:       liuqin-boot-store
 Source20:       liuqin-switch-os.desktop
+Source21:       liuqin-apply-update
+Source22:       liuqin-rtc-clock
+Source23:       liuqin-rtc-restore.service
+Source24:       liuqin-rtc-save.service
+Source25:       liuqin-rtc-save.timer
+Source26:       liuqin-backlight-restore
+Source27:       liuqin-backlight-restore.service
+Source28:       90-liuqin-rtc-backlight.preset
 # BuildArch is deliberately omitted: rpmbuild --target aarch64 sets the
 # package arch and an explicit BuildArch is rejected by a foreign build host.
 AutoReqProv:    no
@@ -126,6 +134,14 @@ install -D -m0755 %{SOURCE16} %{buildroot}%{_prefix}/lib/systemd/system-sleep/55
 install -D -m0755 %{SOURCE17} %{buildroot}%{_libexecdir}/liuqin/liuqin-video
 install -D -m0755 %{SOURCE18} %{buildroot}%{_sbindir}/liuqin-reboot-recovery
 install -D -m0755 %{SOURCE19} %{buildroot}%{_sbindir}/liuqin-boot-store
+install -D -m0755 %{SOURCE21} %{buildroot}%{_sbindir}/liuqin-apply-update
+install -D -m0755 %{SOURCE22} %{buildroot}%{_libexecdir}/liuqin/liuqin-rtc-clock
+install -D -m0644 %{SOURCE23} %{buildroot}%{_unitdir}/liuqin-rtc-restore.service
+install -D -m0644 %{SOURCE24} %{buildroot}%{_unitdir}/liuqin-rtc-save.service
+install -D -m0644 %{SOURCE25} %{buildroot}%{_unitdir}/liuqin-rtc-save.timer
+install -D -m0755 %{SOURCE26} %{buildroot}%{_libexecdir}/liuqin/liuqin-backlight-restore
+install -D -m0644 %{SOURCE27} %{buildroot}%{_unitdir}/liuqin-backlight-restore.service
+install -D -m0644 %{SOURCE28} %{buildroot}%{_prefix}/lib/systemd/system-preset/90-liuqin-rtc-backlight.preset
 install -D -m0644 %{SOURCE20} %{buildroot}%{_datadir}/applications/liuqin-switch-os.desktop
 sed -i 's|/usr/local/sbin/liuqin-reboot-recovery|/usr/sbin/liuqin-reboot-recovery|g' \
 	%{buildroot}%{_datadir}/applications/liuqin-switch-os.desktop
@@ -142,6 +158,7 @@ sed -i 's|/usr/local/sbin/liuqin-reboot-recovery|/usr/sbin/liuqin-reboot-recover
 %{_unitdir}/liuqin-mipps-auth.service
 %{_unitdir}/liuqin-mipps-battery-auth.service
 %{_prefix}/lib/systemd/system-preset/90-liuqin-mipps.preset
+%{_prefix}/lib/systemd/system-preset/90-liuqin-rtc-backlight.preset
 %{_unitdir}/liuqin-hide-gunyah-node.service
 %{_unitdir}/bluetooth.service.d/20-liuqin-public-address.conf
 %{_unitdir}/NetworkManager.service.d/20-liuqin-wlan-mac.conf
@@ -159,12 +176,19 @@ sed -i 's|/usr/local/sbin/liuqin-reboot-recovery|/usr/sbin/liuqin-reboot-recover
 %config(noreplace) %{_sysconfdir}/chrony.d/00-liuqin-no-rtc.conf
 %{_sbindir}/liuqin-reboot-recovery
 %{_sbindir}/liuqin-boot-store
+%{_sbindir}/liuqin-apply-update
 %{_libexecdir}/liuqin/liuqin-power-keyd
 %{_libexecdir}/liuqin/liuqin-power-key-action
 %{_libexecdir}/liuqin/liuqin-reboot
 %{_libexecdir}/liuqin/liuqin-video
 %{_libexecdir}/liuqin/liuqin-mipps-auth
 %{_libexecdir}/liuqin/liuqin-backlight-default
+%{_libexecdir}/liuqin/liuqin-backlight-restore
+%{_unitdir}/liuqin-backlight-restore.service
+%{_libexecdir}/liuqin/liuqin-rtc-clock
+%{_unitdir}/liuqin-rtc-restore.service
+%{_unitdir}/liuqin-rtc-save.service
+%{_unitdir}/liuqin-rtc-save.timer
 %{_libexecdir}/liuqin/liuqin-wlan-mac
 %{_libexecdir}/liuqin/liuqin-bt-public-addr
 %{_libexecdir}/liuqin/liuqin-switch

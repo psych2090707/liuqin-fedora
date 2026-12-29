@@ -1,0 +1,108 @@
+usb: dwc3: report host context loss on Liuqin system suspend
+
+Liuqin shuts down the DWC3 core in deep suspend. With a SuperSpeed
+disk attached the first resume faults on stream ID 0
+and xHCI reports a Host System Error. On the next resume xHCI
+detects USBSTS 0x101d and reinitializes the controller.
+
+Record a full host exit at the DWC3 parent, after child suspend.
+Pass that information to the platform xHCI system resume path so
+it can reset the controller before issuing DMA against stale state.
+Consume the flag once. If suspend stops before the parent callback,
+keep the normal restore path. Leave runtime PM and wakeup policy
+alone.
+
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+index 0131539..0450037 100644
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -2560,16 +2560,21 @@ static void dwc3_suspend_hsphy(struct dwc3 *dwc)
+ 
+ static void dwc3_suspend_core(struct dwc3 *dwc)
+ {
++	bool liuqin = of_machine_is_compatible("xiaomi,liuqin") &&
++		      of_device_is_compatible(dwc->dev->of_node, "qcom,sm8450-dwc3");
++
+ 	/*
+ 	 * Liuqin needs the L2 request before the eUSB2 PHY and repeater
+ 	 * lose power. Full reinitialization restores the active quirks.
+ 	 */
+-	if (of_machine_is_compatible("xiaomi,liuqin") &&
+-	    of_device_is_compatible(dwc->dev->of_node, "qcom,sm8450-dwc3") &&
+-	    !pm_runtime_suspended(dwc->dev))
++	if (liuqin && !pm_runtime_suspended(dwc->dev))
+ 		dwc3_suspend_hsphy(dwc);
+ 
+ 	dwc3_core_exit(dwc);
++
++	/* Only a full host shutdown invalidates the child's saved state. */
++	if (liuqin && dwc->current_dr_role == DWC3_GCTL_PRTCAP_HOST)
++		dwc->xhci_power_lost = true;
+ }
+ 
+ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
+diff --git a/drivers/usb/dwc3/core.h b/drivers/usb/dwc3/core.h
+index 267c922..c4fa112 100644
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -1134,6 +1134,7 @@ struct dwc3_glue_ops {
+  * @usb3_lpm_capable: set if hadrware supports Link Power Management
+  * @usb2_lpm_disable: set to disable usb2 lpm for host
+  * @usb2_gadget_lpm_disable: set to disable usb2 lpm for gadget
++ * @xhci_power_lost: host context was lost during full system suspend
+  * @needs_full_reinit: set to indicate the core may lose power and need full
+  *			initialization during system pm
+  * @disable_scramble_quirk: set if we enable the disable scramble quirk
+@@ -1403,6 +1404,7 @@ struct dwc3 {
+ 	unsigned		usb3_lpm_capable:1;
+ 	unsigned		usb2_lpm_disable:1;
+ 	unsigned		usb2_gadget_lpm_disable:1;
++	unsigned		xhci_power_lost:1;
+ 	unsigned		needs_full_reinit:1;
+ 
+ 	unsigned		disable_scramble_quirk:1;
+diff --git a/drivers/usb/dwc3/host.c b/drivers/usb/dwc3/host.c
+index cd1e520..32a300e 100644
+--- a/drivers/usb/dwc3/host.c
++++ b/drivers/usb/dwc3/host.c
+@@ -14,9 +14,7 @@
+ #include <linux/usb/hcd.h>
+ #include <linux/bitfield.h>
+ 
+-#include "../host/xhci-port.h"
+-#include "../host/xhci-ext-caps.h"
+-#include "../host/xhci-caps.h"
++#include "../host/xhci.h"
+ #include "../host/xhci-plat.h"
+ #include "core.h"
+ 
+@@ -78,8 +76,21 @@ static void dwc3_xhci_plat_start(struct usb_hcd *hcd)
+ 	dwc3_enable_susphy(dwc, true);
+ }
+ 
++static int dwc3_xhci_resume_quirk(struct usb_hcd *hcd)
++{
++	struct dwc3 *dwc = dev_get_drvdata(hcd->self.controller->parent);
++	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
++
++	/* A later suspend can abort before reaching the DWC3 parent. */
++	priv->power_lost = dwc->xhci_power_lost;
++	dwc->xhci_power_lost = false;
++
++	return 0;
++}
++
+ static const struct xhci_plat_priv dwc3_xhci_plat_quirk = {
+ 	.plat_start = dwc3_xhci_plat_start,
++	.resume_quirk = dwc3_xhci_resume_quirk,
+ };
+ 
+ static void dwc3_host_fill_xhci_irq_res(struct dwc3 *dwc,
+@@ -153,6 +164,7 @@ int dwc3_host_init(struct dwc3 *dwc)
+ 
+ 	xhci->dev.parent	= dwc->dev;
+ 
++	dwc->xhci_power_lost = false;
+ 	dwc->xhci = xhci;
+ 
+ 	ret = platform_device_add_resources(xhci, dwc->xhci_resources,

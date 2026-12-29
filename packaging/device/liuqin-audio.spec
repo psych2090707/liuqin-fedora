@@ -17,7 +17,7 @@
 # scale (per-device protection calibration is provisioned from persist).
 
 Name:           liuqin-audio
-Version:        0.6.3
+Version:        0.6.4
 Release:        1%{?dist}
 Summary:        Xiaomi Pad 6 Pro (liuqin) AudioReach topology and ALSA UCM2 configuration
 License:        BSD-3-Clause AND MIT
@@ -31,6 +31,7 @@ Source5:        NOTICE
 Source6:        LICENSE
 Source7:        audio-topology-README.md
 Source8:        50-quad-upmix.conf
+Source9:        50-liuqin-speaker-eq.conf
 # BuildArch is deliberately omitted: rpmbuild --target aarch64 sets the
 # package arch and an explicit BuildArch is rejected by a foreign build host.
 AutoReqProv:    no
@@ -89,6 +90,8 @@ install -D -m0644 %{SOURCE8} \
 	%{buildroot}%{_datadir}/pipewire/client.conf.d/50-quad-upmix.conf
 install -D -m0644 %{SOURCE8} \
 	%{buildroot}%{_datadir}/pipewire/pipewire-pulse.conf.d/50-quad-upmix.conf
+install -D -m0644 %{SOURCE9} \
+	%{buildroot}%{_datadir}/wireplumber/wireplumber.conf.d/50-liuqin-speaker-eq.conf
 install -D -m0644 %{SOURCE6} %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
 install -D -m0644 %{SOURCE5} %{buildroot}%{_datadir}/licenses/%{name}/NOTICE
 install -D -m0644 %{SOURCE7} %{buildroot}%{_defaultdocdir}/%{name}/README.audio-topology.md
@@ -103,8 +106,16 @@ install -D -m0644 %{SOURCE7} %{buildroot}%{_defaultdocdir}/%{name}/README.audio-
 %{_datadir}/alsa/ucm2/Qualcomm/sm8450/Xiaomi-Pad-6-Pro/HiFi-Quad.conf
 %{_datadir}/pipewire/client.conf.d/50-quad-upmix.conf
 %{_datadir}/pipewire/pipewire-pulse.conf.d/50-quad-upmix.conf
+%{_datadir}/wireplumber/wireplumber.conf.d/50-liuqin-speaker-eq.conf
 
 %changelog
+* Mon Dec 28 2026 liuqin-fedora project <liuqin@localhost> - 0.6.4-1
+- Fix landscape stereo L/R speaker grouping in HiFi.conf (TL+TR left edge,
+  BL+BR right edge) and align HiFi-Quad.conf 4.0 positions (FL=TR, FR=BR,
+  RL=TL, RR=BL) with normal landscape orientation.
+- Add system-level WirePlumber in-place filter-graph EQ (50-liuqin-speaker-eq.conf)
+  targeting only the built-in speaker ALSA sink to correct the raw 200 Hz..8 kHz
+  tin-can tilt using built-in biquads aligned with OS3.0.7.0 MiSound/Dolby.
 * Sun Dec 06 2026 liuqin-fedora project <liuqin@localhost> - 0.6.3-1
 - Align CS35L41 UCM with OS2.0.6.0 stock settings: set Digital PCM Volume to
   817 (0 dB instead of +12 dB overdrive), enable DRE, and toggle HW Noise Gate

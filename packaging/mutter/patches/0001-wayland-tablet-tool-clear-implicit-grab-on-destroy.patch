@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liuqin-fedora-port <liuqin-fedora-port@localhost>
+Date: Mon, 28 Dec 2026 23:36:45 +0800
+Subject: [PATCH 1/4] wayland/tablet-tool: Clear implicit grab surface before
+ invalidating focus
+
+Upstream issue: https://gitlab.gnome.org/GNOME/mutter/-/issues/5344
+(regression from !5043 / d95c853e2).
+
+When a surface is destroyed while a tablet stylus tip or button is
+pressed on it, current_surface_destroyed() runs before
+implicit_grab_surface_destroyed() and invalidates focus.
+default_get_focus_surface() then returns the dying implicit_grab_surface,
+re-focusing a surface that is losing its role and wl_resource. Subsequent
+pen motion or wp_cursor_shape_device_v1.set_shape requests then SIGSEGV
+in meta_wayland_surface_get_relative_coordinates() or
+wl_resource_get_client(NULL).
+
+Clear tool->implicit_grab_surface first in current_surface_destroyed()
+when it matches the destroyed surface, invalidate focus if an implicit
+grab surface is destroyed while current points elsewhere, clear the
+implicit grab on CLUTTER_PROXIMITY_OUT, and harden button accounting
+against out-of-range button indices or underflow.
+---
+ src/wayland/meta-wayland-tablet-tool.c | 21 ++++++++++++++++++---
+ 1 file changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/src/wayland/meta-wayland-tablet-tool.c b/src/wayland/meta-wayland-tablet-tool.c
+index d25de93..5c4743e 100644
+--- a/src/wayland/meta-wayland-tablet-tool.c
++++ b/src/wayland/meta-wayland-tablet-tool.c
+@@ -612,13 +612,16 @@ meta_wayland_tablet_tool_account_button (MetaWaylandTabletTool *tool,
+       if (tool->pressed_buttons == 0)
+         meta_wayland_tablet_tool_set_implicit_grab_surface (tool, tool->current);
+ 
+-      tool->pressed_buttons |= 1 << (button - 1);
++      if (button >= 1 && button <= 32)
++        tool->pressed_buttons |= 1U << (button - 1);
+       tool->button_count++;
+     }
+   else if (event_type == CLUTTER_BUTTON_RELEASE)
+     {
+-      tool->pressed_buttons &= ~(1 << (button - 1));
+-      tool->button_count--;
++      if (button >= 1 && button <= 32)
++        tool->pressed_buttons &= ~(1U << (button - 1));
++      if (tool->button_count > 0)
++        tool->button_count--;
+ 
+       if (tool->pressed_buttons == 0)
+         meta_wayland_tablet_tool_set_implicit_grab_surface (tool, NULL);
+@@ -629,6 +632,9 @@ static void
+ current_surface_destroyed (MetaWaylandSurface    *surface,
+                            MetaWaylandTabletTool *tool)
+ {
++  if (tool->implicit_grab_surface == surface)
++    meta_wayland_tablet_tool_set_implicit_grab_surface (tool, NULL);
++
+   meta_wayland_tablet_tool_set_current_surface (tool, NULL);
+ }
+ 
+@@ -948,6 +954,7 @@ meta_wayland_tablet_tool_update (MetaWaylandTabletTool *tool,
+     case CLUTTER_PROXIMITY_OUT:
+       meta_wayland_tablet_update_sprite (tool->current_tablet, NULL);
+       tool->current_tablet = NULL;
++      meta_wayland_tablet_tool_set_implicit_grab_surface (tool, NULL);
+       meta_wayland_tablet_tool_set_current_surface (tool, NULL);
+       meta_wayland_tablet_tool_set_cursor_surface (tool, NULL);
+       break;
+@@ -961,6 +968,14 @@ implicit_grab_surface_destroyed (MetaWaylandSurface    *surface,
+                                  MetaWaylandTabletTool *tool)
+ {
+   meta_wayland_tablet_tool_set_implicit_grab_surface (tool, NULL);
++
++  if (tool->current_tablet && tool->current_tablet->sprite)
++    {
++      MetaWaylandInput *input = meta_wayland_seat_get_input (tool->seat->seat);
++
++      meta_wayland_input_invalidate_focus (input,
++                                           CLUTTER_FOCUS (tool->current_tablet->sprite));
++    }
+ }
+ 
+ static void

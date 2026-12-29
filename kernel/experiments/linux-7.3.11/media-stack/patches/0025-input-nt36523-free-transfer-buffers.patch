@@ -1,0 +1,18 @@
+From: liuqin Fedora maintainers <liuqin@localhost>
+Subject: [PATCH] Input: nt36523: free transfer buffers after IRQ and work teardown
+
+Source: Seeker0472/liuqin-nixos commit bfe56dbc0a5c.
+---
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.c b/drivers/input/touchscreen/nt36523/nt36xxx.c
+index 6333d1e..c00a959 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -1857,6 +1857,8 @@ static void nvt_ts_remove(struct spi_device *client)
+ 	spi_set_drvdata(client, NULL);
+ 
+ 	if (ts) {
++		kfree(ts->rbuf);
++		kfree(ts->xbuf);
+ 		kfree(ts);
+ 		ts = NULL;
+ 	}

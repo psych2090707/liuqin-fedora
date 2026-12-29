@@ -1,0 +1,26 @@
+Subject: arm64: dts: qcom: sm8450: describe the CDSP path to DDR
+
+The CDSP needs the compute NoC to reach DDR during startup. Since
+11a44c6087c6 ("interconnect: qcom: implement get_bw with rpmh_read"),
+an unvoted BCM can stay off at probe. Without the CDSP path, firmware
+authentication succeeds on SM8475 but the remote never publishes its
+SMP2P state and the driver times out waiting for the ready interrupt.
+
+Describe the path as on SM8550, using SM8450's own provider IDs. The
+existing Q6v5 driver votes for it on prepare and drops the vote on
+handover or on failure. No permanent bandwidth floor is needed.
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8450.dtsi b/arch/arm64/boot/dts/qcom/sm8450.dtsi
+index 7baf27a..80b4326 100644
+--- a/arch/arm64/boot/dts/qcom/sm8450.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8450.dtsi
+@@ -3074,6 +3074,9 @@
+ 					<&rpmhpd RPMHPD_MXC>;
+ 			power-domain-names = "cx", "mxc";
+ 
++			interconnects = <&nsp_noc MASTER_CDSP_PROC QCOM_ICC_TAG_ALWAYS
++					 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
++
+ 			memory-region = <&cdsp_mem>;
+ 
+ 			qcom,qmp = <&aoss_qmp>;

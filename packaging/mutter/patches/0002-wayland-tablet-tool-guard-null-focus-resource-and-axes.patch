@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liuqin-fedora-port <liuqin-fedora-port@localhost>
+Date: Mon, 28 Dec 2026 23:36:45 +0800
+Subject: [PATCH 2/4] wayland/tablet-tool: Guard against NULL focus resource,
+ sprite, and axes
+
+Upstream issues/MR:
+- https://gitlab.gnome.org/GNOME/mutter/-/issues/5215
+- https://gitlab.gnome.org/GNOME/mutter/-/issues/5257
+- https://gitlab.gnome.org/GNOME/mutter/-/merge_requests/5518
+
+Guard tool->focus_surface->resource against NULL in
+meta_wayland_tablet_tool_check_focus_serial(),
+meta_wayland_tablet_tool_create_new_resource(), broadcast_proximity_in(),
+handle_motion_event(), and handle_button_event(). Also guard against NULL
+tablet_resource, cursor_surface->role, sprite in repick_for_event(), and
+NULL axes array returned by clutter_event_get_axes().
+---
+ src/wayland/meta-wayland-tablet-tool.c | 41 ++++++++++++++++++++++----
+ 1 file changed, 35 insertions(+), 6 deletions(-)
+
+diff --git a/src/wayland/meta-wayland-tablet-tool.c b/src/wayland/meta-wayland-tablet-tool.c
+index 5c4743e..1bef4f9 100644
+--- a/src/wayland/meta-wayland-tablet-tool.c
++++ b/src/wayland/meta-wayland-tablet-tool.c
+@@ -146,7 +146,7 @@ meta_wayland_tablet_tool_get_cursor (MetaWaylandTabletTool *tool,
+       switch (tool->cursor_source)
+         {
+         case CURSOR_SOURCE_SURFACE:
+-          if (tool->cursor_surface)
++          if (tool->cursor_surface && tool->cursor_surface->role)
+             {
+               MetaWaylandCursorSurface *cursor_surface =
+                 META_WAYLAND_CURSOR_SURFACE (tool->cursor_surface->role);
+@@ -187,10 +187,13 @@ meta_wayland_tablet_tool_set_cursor_surface (MetaWaylandTabletTool *tool,
+ 
+   if (tool->cursor_surface)
+     {
+-      MetaWaylandCursorSurface *cursor_surface;
++      if (tool->cursor_surface->role)
++        {
++          MetaWaylandCursorSurface *cursor_surface;
+ 
+-      cursor_surface = META_WAYLAND_CURSOR_SURFACE (tool->cursor_surface->role);
+-      meta_wayland_cursor_surface_set_renderer (cursor_surface, NULL);
++          cursor_surface = META_WAYLAND_CURSOR_SURFACE (tool->cursor_surface->role);
++          meta_wayland_cursor_surface_set_renderer (cursor_surface, NULL);
++        }
+ 
+       meta_wayland_surface_update_outputs (tool->cursor_surface);
+       wl_list_remove (&tool->cursor_surface_destroy_listener.link);
+@@ -326,9 +329,14 @@ broadcast_proximity_in (MetaWaylandTabletTool *tool)
+   struct wl_resource *resource, *tablet_resource;
+   struct wl_client *client;
+ 
++  if (!tool->focus_surface || !tool->focus_surface->resource || !tool->current_tablet)
++    return;
++
+   client = wl_resource_get_client (tool->focus_surface->resource);
+   tablet_resource = meta_wayland_tablet_lookup_resource (tool->current_tablet,
+                                                          client);
++  if (!tablet_resource)
++    return;
+ 
+   wl_resource_for_each (resource, &tool->focus_resource_list)
+     {
+@@ -570,6 +578,7 @@ meta_wayland_tablet_tool_create_new_resource (MetaWaylandTabletTool *tool,
+   wl_resource_set_user_data (resource, tool);
+ 
+   if (tool->focus_surface &&
++      tool->focus_surface->resource &&
+       wl_resource_get_client (tool->focus_surface->resource) == client)
+     {
+       wl_list_insert (&tool->focus_resource_list, wl_resource_get_link (resource));
+@@ -691,6 +700,9 @@ repick_for_event (MetaWaylandTabletTool *tool,
+   ClutterSprite *sprite;
+ 
+   sprite = clutter_backend_get_sprite (clutter_backend, stage, for_event);
++  if (!sprite)
++    return;
++
+   actor = clutter_focus_get_current_actor (CLUTTER_FOCUS (sprite));
+ 
+   if (META_IS_SURFACE_ACTOR_WAYLAND (actor))
+@@ -790,6 +802,9 @@ broadcast_axis (MetaWaylandTabletTool *tool,
+   double *axes, val;
+ 
+   axes = clutter_event_get_axes (event, NULL);
++  if (!axes)
++    return;
++
+   val = axes[axis];
+   value = (uint32_t) (val * TABLET_AXIS_MAX);
+ 
+@@ -820,6 +835,9 @@ broadcast_tilt (MetaWaylandTabletTool *tool,
+   double *axes, xtilt, ytilt;
+ 
+   axes = clutter_event_get_axes (event, NULL);
++  if (!axes)
++    return;
++
+   xtilt = axes[CLUTTER_INPUT_AXIS_XTILT];
+   ytilt = axes[CLUTTER_INPUT_AXIS_YTILT];
+ 
+@@ -839,6 +857,9 @@ broadcast_rotation (MetaWaylandTabletTool *tool,
+   double *axes, rotation;
+ 
+   axes = clutter_event_get_axes (event, NULL);
++  if (!axes)
++    return;
++
+   rotation = axes[CLUTTER_INPUT_AXIS_ROTATION];
+ 
+   wl_resource_for_each (resource, &tool->focus_resource_list)
+@@ -857,6 +878,9 @@ broadcast_wheel (MetaWaylandTabletTool *tool,
+   gint32 clicks = 0;
+ 
+   axes = clutter_event_get_axes (event, NULL);
++  if (!axes)
++    return;
++
+   angle = axes[CLUTTER_INPUT_AXIS_WHEEL];
+ 
+   /* FIXME: Perform proper angle-to-clicks accumulation elsewhere */
+@@ -901,7 +925,9 @@ static void
+ handle_motion_event (MetaWaylandTabletTool *tool,
+                      const ClutterEvent    *event)
+ {
+-  g_assert (tool->focus_surface);
++  if (!tool->focus_surface || !tool->focus_surface->resource)
++    return;
++
+   broadcast_motion (tool, event);
+   broadcast_axes (tool, event);
+   broadcast_frame (tool, event);
+@@ -914,7 +940,8 @@ handle_button_event (MetaWaylandTabletTool *tool,
+   ClutterEventType event_type;
+   int button;
+ 
+-  g_assert (tool->focus_surface);
++  if (!tool->focus_surface || !tool->focus_surface->resource)
++    return;
+ 
+   event_type = clutter_event_type (event);
+   button = clutter_event_get_button (event);
+@@ -1133,6 +1160,8 @@ meta_wayland_tablet_tool_check_focus_serial (MetaWaylandTabletTool *tool,
+     return FALSE;
+   if (tool->current_tablet == NULL)
+     return FALSE;
++  if (tool->focus_surface->resource == NULL)
++    return FALSE;
+   if (wl_resource_get_client (tool->focus_surface->resource) != client)
+     return FALSE;
+   if (tool->proximity_serial - serial > G_MAXUINT32 / 2)

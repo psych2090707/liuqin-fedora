@@ -1,0 +1,23 @@
+soundwire: qcom: handle automatic enumeration errors
+
+The controller enables both enumeration interrupts. Report the cause and
+let the common path acknowledge them without returning IRQ_NONE for an
+interrupt the controller owns. Keep the interrupt mask unchanged.
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index a4cb628..603a836 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -879,6 +879,12 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
+ 			case SWRM_INTERRUPT_STATUS_SPECIAL_CMD_ID_FINISHED:
+ 				complete(&ctrl->broadcast);
+ 				break;
++			case SWRM_INTERRUPT_STATUS_AUTO_ENUM_FAILED:
++				dev_err_ratelimited(ctrl->dev, "SWR auto-enumeration failed\n");
++				break;
++			case SWRM_INTERRUPT_STATUS_AUTO_ENUM_TABLE_IS_FULL:
++				dev_err_ratelimited(ctrl->dev, "SWR auto-enumeration table full\n");
++				break;
+ 			case SWRM_INTERRUPT_STATUS_BUS_RESET_FINISHED_V2:
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_CLK_STOP_FINISHED_V2:

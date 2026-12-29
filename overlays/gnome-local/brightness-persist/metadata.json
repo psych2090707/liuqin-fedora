@@ -1,0 +1,7 @@
+{
+  "uuid": "liuqin-brightness-persist@liuqin.local",
+  "name": "Liuqin EDID-less Brightness Persistence",
+  "description": "Persist GNOME Shell 51 display brightness on internal DSI panels without EDID metadata.",
+  "shell-version": ["51"],
+  "version": 1
+}

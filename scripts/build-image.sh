@@ -993,6 +993,9 @@ apply_rootfs_overlays() {
 		stylus_ext="$rootfs_stage/usr/share/gnome-shell/extensions/liuqin-stylus-battery@liuqin"
 		sudo install -d -m 0755 "$stylus_ext"
 		sudo install -m 0644 "$project_root/overlays/gnome-local/stylus/extension/"* "$stylus_ext/"
+		brightness_ext="$rootfs_stage/usr/share/gnome-shell/extensions/liuqin-brightness-persist@liuqin.local"
+		sudo install -d -m 0755 "$brightness_ext"
+		sudo install -m 0644 "$project_root/overlays/gnome-local/brightness-persist/"* "$brightness_ext/"
 		# Power/lid policy and appearance bridge are current maintenance sources.
 		sudo rsync -aHAX --numeric-ids --chown=0:0 "$project_root/overlays/gnome-local/power/usr/" "$rootfs_stage/usr/" ||
 			die "cannot install liuqin GNOME power helpers"
@@ -1039,7 +1042,7 @@ apply_rootfs_overlays() {
 		sudo install -d -m 0755 "$rootfs_stage/etc/dconf/db/local.d"
 		sudo tee "$rootfs_stage/etc/dconf/db/local.d/30-liuqin-gnome-extensions" >/dev/null <<'EOF'
 [org/gnome/shell]
-enabled-extensions=['liuqin-tablet-keyboard@liuqin', 'liuqin-stylus-battery@liuqin', 'light-style@gnome-shell-extensions.gcampax.github.com']
+enabled-extensions=['liuqin-tablet-keyboard@liuqin', 'liuqin-stylus-battery@liuqin', 'liuqin-brightness-persist@liuqin.local', 'light-style@gnome-shell-extensions.gcampax.github.com']
 EOF
 		sudo chmod 0644 "$rootfs_stage/etc/dconf/db/local.d/30-liuqin-gnome-extensions"
 		sudo chroot "$rootfs_stage" dconf update ||
@@ -1070,6 +1073,14 @@ EOF
 				die "$unit is still enabled after preset; two power policy owners would run"
 			fi
 		done
+		if sudo test -f "$rootfs_stage/usr/lib/systemd/system-preset/90-liuqin-rtc-backlight.preset"; then
+			for unit in liuqin-rtc-restore.service liuqin-rtc-save.timer liuqin-backlight-restore.service; do
+				sudo chroot "$rootfs_stage" systemctl preset "$unit" ||
+					die "cannot apply 90-liuqin-rtc-backlight.preset to $unit"
+				sudo chroot "$rootfs_stage" systemctl is-enabled --quiet "$unit" ||
+					die "$unit is not enabled after preset"
+			done
+		fi
 	fi
 	# Any loose files under overlays/rootfs/ (device-layer files belong in
 	# overlays/rootfs/rootfs.d/<NN>-<component>/ instead).

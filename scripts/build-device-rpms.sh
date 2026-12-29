@@ -126,6 +126,14 @@ cp "$packaging/helpers/liuqin-video" "$stage/SOURCES/"
 cp "$project_root/tools/dual-boot-recovery/fedora/liuqin-reboot-recovery" "$stage/SOURCES/"
 cp "$project_root/tools/dual-boot-recovery/fedora/liuqin-boot-store" "$stage/SOURCES/"
 cp "$project_root/tools/dual-boot-recovery/fedora/liuqin-switch-os.desktop" "$stage/SOURCES/"
+cp "$project_root/tools/liuqin-apply-update" "$stage/SOURCES/"
+cp "$packaging/helpers/liuqin-rtc-clock" "$stage/SOURCES/"
+cp "$packaging/liuqin-rtc-restore.service" "$stage/SOURCES/"
+cp "$packaging/liuqin-rtc-save.service" "$stage/SOURCES/"
+cp "$packaging/liuqin-rtc-save.timer" "$stage/SOURCES/"
+cp "$packaging/helpers/liuqin-backlight-restore" "$stage/SOURCES/"
+cp "$packaging/liuqin-backlight-restore.service" "$stage/SOURCES/"
+cp "$packaging/90-liuqin-rtc-backlight.preset" "$stage/SOURCES/"
 cp "$packaging/container/build-inner.sh" "$stage/scripts/"
 cp "$packaging/container/postprocess.py" "$stage/scripts/"
 cp "$packaging/container/verify-install.py" "$stage/scripts/"
@@ -173,6 +181,7 @@ if [[ ,$only, == *,audio,* ]]; then
 	log 'packing audio topology and UCM2 sources'
 	cp "$upstream/device/audio-topology/liuqin-speakers.m4" "$stage/SOURCES/"
 	cp "$project_root/packaging/device/pipewire/50-quad-upmix.conf" "$stage/SOURCES/"
+	cp "$project_root/packaging/device/pipewire/50-liuqin-speaker-eq.conf" "$stage/SOURCES/"
 	cp "$upstream/tools/build-liuqin-audio-topology.sh" "$stage/SOURCES/"
 	# Overlay the project's UCM2 files on the read-only upstream tree.  The
 	# upstream checkout stays untouched; the overlay adds the second card profile
@@ -257,7 +266,7 @@ write_sums "$stage/SOURCES/source-sha256-firmware.txt" \
 if [[ ,$only, == *,audio,* ]]; then
 	write_sums "$stage/SOURCES/source-sha256-audio.txt" \
 		audioreach-topology.tar liuqin-speakers.m4 build-liuqin-audio-topology.sh \
-		ucm2.tar 50-quad-upmix.conf NOTICE LICENSE audio-topology-README.md
+		ucm2.tar 50-quad-upmix.conf 50-liuqin-speaker-eq.conf NOTICE LICENSE audio-topology-README.md
 fi
 write_sums "$stage/SOURCES/source-sha256-device-support.txt" \
 	device-support-tree.tar relocate-device-support.sh liuqin-power-key-action \
@@ -265,7 +274,9 @@ write_sums "$stage/SOURCES/source-sha256-device-support.txt" \
 	liuqin-daily-log.py liuqin-daily-log.service liuqin-daily-log.timer \
 	liuqin-gpu-hang-watch.py liuqin-gpu-hang-watch.service \
 	liuqin-iris-order.conf 55-liuqin-radio-off \
-	liuqin-video liuqin-reboot-recovery liuqin-boot-store liuqin-switch-os.desktop \
+	liuqin-video liuqin-reboot-recovery liuqin-boot-store liuqin-switch-os.desktop liuqin-apply-update \
+	liuqin-rtc-clock liuqin-rtc-restore.service liuqin-rtc-save.service liuqin-rtc-save.timer \
+	liuqin-backlight-restore liuqin-backlight-restore.service 90-liuqin-rtc-backlight.preset \
 	NOTICE LICENSE device-support-README.md
 
 # --- host-side build inputs metadata ----------------------------------------

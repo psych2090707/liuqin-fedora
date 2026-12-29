@@ -1,0 +1,75 @@
+Subject: soc: qcom: track the standalone ICE domain with the storage host
+
+On SM8475 the separate ICE and UFS controller share UFS_PHY_GDSC.
+Gating the clocks in the host's suspend path leaves ICE with runtime
+PM disabled. genpd therefore sees another active member even after
+all UFS clocks have stopped.
+
+Use a runtime PM link as suggested by Ulf Hansson in the ICE clock
+scaling discussion. Take the initial reference during consumer probe,
+before any keyslot traffic. Leave the existing clock, reset and BIST
+ordering with the host. Embedded ICE has no supplier device.
+
+Link: https://lore.kernel.org/r/51a4304d-2280-4fa3-a811-91ec46001148@oss.qualcomm.com
+FIXME(upstream): Drop when standalone ICE participates in runtime PM
+and its consumer holds the supplier throughout host activity.
+
+diff --git a/drivers/soc/qcom/ice.c b/drivers/soc/qcom/ice.c
+index f9ac455..d07bbd3 100644
+--- a/drivers/soc/qcom/ice.c
++++ b/drivers/soc/qcom/ice.c
+@@ -16,6 +16,7 @@
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/xarray.h>
+ 
+ #include <linux/firmware/qcom/qcom_scm.h>
+@@ -675,7 +676,13 @@ static struct qcom_ice *of_qcom_ice_get(struct device *dev)
+ 			return ice;
+ 	}
+ 
+-	link = device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_SUPPLIER);
++	/*
++	 * Keep the standalone ICE domain available from the first access
++	 * during host probe, not just from the first runtime resume. The
++	 * host still sequences ICE clocks and HWKM around its own reset.
++	 */
++	link = device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_SUPPLIER |
++			       DL_FLAG_PM_RUNTIME | DL_FLAG_RPM_ACTIVE);
+ 	if (!link) {
+ 		dev_err(&pdev->dev,
+ 			"Failed to create device link to consumer %s\n",
+@@ -738,6 +745,7 @@ static int qcom_ice_probe(struct platform_device *pdev)
+ 	unsigned long phandle = pdev->dev.of_node->phandle;
+ 	struct qcom_ice *engine;
+ 	void __iomem *base;
++	int ret;
+ 
+ 	guard(mutex)(&ice_mutex);
+ 
+@@ -750,15 +758,16 @@ static int qcom_ice_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	engine = qcom_ice_create(&pdev->dev, base);
+-	if (IS_ERR(engine)) {
+-		/* Store the error pointer for devm_of_qcom_ice_get() */
+-		xa_store(&ice_handles, phandle, engine, GFP_KERNEL);
+-		return PTR_ERR(engine);
++	if (!IS_ERR(engine)) {
++		/* Let genpd suspend ICE when its storage host goes idle. */
++		ret = devm_pm_runtime_set_active_enabled(&pdev->dev);
++		if (ret)
++			engine = ERR_PTR(ret);
+ 	}
+ 
+-	xa_store(&ice_handles, phandle, engine, GFP_KERNEL);
+-
+-	return 0;
++	/* Publish only after PM is ready, including errors for consumers. */
++	ret = xa_err(xa_store(&ice_handles, phandle, engine, GFP_KERNEL));
++	return ret ?: PTR_ERR_OR_ZERO(engine);
+ }
+ 
+ static void qcom_ice_remove(struct platform_device *pdev)

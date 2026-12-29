@@ -5,11 +5,13 @@
 The device-side work stays in ``install.py``; this program only coordinates
 what a user or an agent must do around it:
 
-    doctor     inspect the host, Fastboot, the bundle and (optionally) the tablet
-    fetch      download a GitHub Release base image, verify and extract it
-    firmware   fetch the pinned upstream firmware files the public base omits
-    prepare    build the private install bundle (password + firmware)
-    install    forward to install.py (--check, --dry-run or an authorised write)
+    doctor         inspect the host, Fastboot, the bundle and (optionally) the tablet
+    fetch          download a GitHub Release base image, verify and extract it
+    firmware       fetch the pinned upstream firmware files the public base omits
+    prepare        build the private install bundle (password + firmware)
+    install        forward to install.py (--check, --dry-run or an authorised write)
+    prepare-update build a private incremental update bundle (no password or /home touch)
+    update         apply a non-destructive incremental update over USB (update.py)
 
 Every command prints ``STAGE ...`` lines and can emit JSON with ``--json`` so
 an agent can coordinate the run without scraping prose.  Nothing here writes
@@ -74,6 +76,14 @@ def installer_script():
         if candidate.is_file():
             return candidate
     fail('install.py is missing next to this program; use a complete release image',
+         EXIT_ENVIRONMENT)
+
+
+def updater_script():
+    for candidate in (HERE / 'update.py', HERE.parent / 'installer/update.py'):
+        if candidate.is_file():
+            return candidate
+    fail('update.py is missing next to this program; use a complete release image',
          EXIT_ENVIRONMENT)
 
 
@@ -427,11 +437,14 @@ def firmware_sources(manifest):
 def command_firmware(args):
     base = Path(args.base).expanduser().resolve()
     manifest_path = base / 'image.json'
+    if not manifest_path.is_file() and (base / 'update.json').is_file():
+        manifest_path = base / 'update.json'
     if not manifest_path.is_file():
-        fail('--base must be an extracted public base with image.json: ' + str(base), EXIT_USAGE)
+        fail('--base must be an extracted public base with image.json or update.json: ' + str(base),
+             EXIT_USAGE)
     manifest = json.loads(manifest_path.read_text())
     if manifest.get('device') != 'liuqin':
-        fail('this is not a liuqin public base image', EXIT_VERIFY)
+        fail('this is not a liuqin public base image or update', EXIT_VERIFY)
     source = manifest.get('firmware_source', {})
     owner, repo = github_repo(source.get('repository', ''))
     commit = source.get('commit')
@@ -525,6 +538,45 @@ def command_prepare(args):
     return EXIT_OK
 
 
+def command_prepare_update(args):
+    stage('prepare-update', 'build private incremental update bundle; no device access')
+    arguments = [sys.executable, prepare_script(), 'prepare-update',
+                 '--base', str(Path(args.base).expanduser())]
+    if getattr(args, 'firmware', None):
+        arguments += ['--firmware', str(Path(args.firmware).expanduser())]
+    if args.check:
+        arguments.append('--check')
+    else:
+        arguments += ['--out', str(Path(args.out).expanduser())]
+        if getattr(args, 'stock_rom', None):
+            arguments += ['--stock-rom', str(Path(args.stock_rom).expanduser())]
+        if getattr(args, 'recovery_dtbo', None):
+            arguments += ['--recovery-dtbo', str(Path(args.recovery_dtbo).expanduser())]
+        if getattr(args, 'avb_key', None):
+            arguments += ['--avb-key', str(Path(args.avb_key).expanduser())]
+    result = subprocess.run(arguments)
+    if result.returncode != 0:
+        return result.returncode
+    if not args.check:
+        stage('prepare-update-complete', 'private incremental update bundle written; keep it local')
+    return EXIT_OK
+
+
+def command_update(args):
+    """Forward incremental update options to update.py unchanged (never adds --yes-write-device)."""
+    script = updater_script()
+    report = str(Path.cwd() / 'liuqin-update-report.json') if args.report is None else args.report
+    forwarded = list(args.forwarded)
+    if args.fastboot:
+        forwarded += ['--fastboot', args.fastboot]
+    stage('update', 'forwarding to update.py (non-destructive incremental update)')
+    sys.stdout.flush()
+    result = subprocess.run([sys.executable, str(script), *forwarded, '--report', report])
+    if result.returncode == 0:
+        say('Incremental updater finished; machine-readable report: ' + report)
+    return result.returncode
+
+
 def command_install(args):
     """Forward every unknown flag to install.py unchanged.
 
@@ -611,13 +663,36 @@ def main(argv=None):
     install.add_argument('--report')
     install.set_defaults(function=command_install)
 
+    prep_upd = commands.add_parser('prepare-update',
+                                   help='build a private incremental update bundle (no password prompt)')
+    prep_upd.add_argument('--base', type=Path, required=True)
+    prep_upd.add_argument('--firmware', type=Path)
+    prep_upd.add_argument('--out', type=Path)
+    prep_upd.add_argument('--stock-rom', type=Path,
+                          help='local HyperOS Fastboot ROM (.tgz or dir) to synthesize recovery-fixed.img')
+    prep_upd.add_argument('--recovery-dtbo', type=Path,
+                          help='explicit stock dtbo.img (alternative to --stock-rom)')
+    prep_upd.add_argument('--avb-key', type=Path,
+                          help='optional local RSA2048 PEM key for AVB signing of recovery-fixed.img')
+    prep_upd.add_argument('--check', action='store_true')
+    prep_upd.set_defaults(function=command_prepare_update)
+
+    upd = commands.add_parser(
+        'update', help='apply a non-destructive incremental update over USB (update.py)',
+        description='Forwards all options to update.py unchanged: --bundle, --installer-img, '
+                    '--serial, --backup, --update-recovery, --also-update-boot-b, --force-boot-a, '
+                    '--check, --dry-run, --yes-write-device. Never erases userdata or /home.')
+    upd.add_argument('--fastboot')
+    upd.add_argument('--report')
+    upd.set_defaults(function=command_update)
+
     args, forwarded = parser.parse_known_args(argv)
-    if args.command == 'install':
+    if args.command in ('install', 'update'):
         args.forwarded = forwarded
     elif forwarded:
         parser.error('unexpected arguments for ' + args.command + ': ' + ' '.join(forwarded))
-    if getattr(args, 'out', None) is None and args.command == 'prepare' and not args.check:
-        parser.error('prepare needs --out unless --check is used')
+    if getattr(args, 'out', None) is None and args.command in ('prepare', 'prepare-update') and not args.check:
+        parser.error(args.command + ' needs --out unless --check is used')
     return args.function(args)
 
 

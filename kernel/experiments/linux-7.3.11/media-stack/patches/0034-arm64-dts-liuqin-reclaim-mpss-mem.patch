@@ -1,0 +1,21 @@
+From: liuqin Fedora maintainers <liuqin@localhost>
+Subject: [PATCH] arm64: dts: qcom: sm8475-xiaomi-liuqin: reclaim unused 306 MiB mpss_mem
+
+Xiaomi Pad 6 Pro is Wi-Fi-only; stock OS3.0.7.0 DTBO entry 15 (fragment@51/52)
+disables both mpss_mem and modem_pas. Keep remoteproc_mpss disabled and its
+memory-region phandle intact while marking mpss_mem disabled to reclaim 306 MiB RAM.
+Reference: Seeker0472/liuqin-nixos commit db81fba7c8c6.
+---
+diff --git a/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dts b/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dts
+index 0658a97..98e32fe 100644
+--- a/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dts
++++ b/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dts
+@@ -2405,3 +2405,8 @@ channel@44c {
+ 		qcom,pre-scaling = <1 1>;
+ 	};
+ };
++
++&mpss_mem {
++	/* Reclaim 306 MiB modem carveout; OS3.0.7.0 stock DTBO entry 15 fragment@51 disables mpss_mem. */
++	status = "disabled";
++};

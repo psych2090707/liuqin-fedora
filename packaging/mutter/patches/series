@@ -1,0 +1,4 @@
+0001-wayland-tablet-tool-clear-implicit-grab-on-destroy.patch
+0002-wayland-tablet-tool-guard-null-focus-resource-and-axes.patch
+0003-wayland-tablet-guard-null-and-removed-tablet.patch
+0004-compositor-cursor-renderer-guard-null-cursor.patch
