@@ -1579,6 +1579,12 @@ stage_root_img() {
 		return 1
 	fi
 	if [ "$public_image" = 1 ]; then
+		# Keep /usr/lib/clock-epoch current with the image build timestamp so
+		# RTC-less cold boots never fall behind newly signed Fedora RPMs under
+		# rpm-sequoia's signature creation time check.
+		sudo mkdir -p "$rootfs_stage/usr/lib"
+		sudo touch "$rootfs_stage/usr/lib/clock-epoch"
+		sudo chmod 0644 "$rootfs_stage/usr/lib/clock-epoch"
 		say "applying the target Fedora SELinux file contexts before packaging"
 		sudo chroot "$rootfs_stage" /usr/sbin/setfiles -F -m \
 			/etc/selinux/targeted/contexts/files/file_contexts / \

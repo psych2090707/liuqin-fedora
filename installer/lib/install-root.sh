@@ -653,7 +653,7 @@ mounted=true
 # flat install contract: FLAT install.  The partition root IS the rootfs root, exactly
 # like root.img and the boot image's Fedora profile; there is no /native-root.
 /usr/bin/tar -xzf "$archive" -C /mnt/install \
-	--numeric-owner --same-owner --same-permissions --acls --xattrs --xattrs-include='*' --warning=no-timestamp
+	--numeric-owner --same-owner --same-permissions --acls --selinux --xattrs --xattrs-include='*' --warning=no-timestamp
 PERSIST_SRC=/run/persist sh /usr/lib/liuqin/provision.sh /mnt/install
 if [ "$rescue" = ENABLE-USB-RESCUE ]; then
 	touch /mnt/install/etc/liuqin-rescue-enabled
@@ -668,10 +668,18 @@ if [ -n "$home" ]; then
 		die 'could not read the home filesystem UUID' \
 			'—— 无法读取 home 文件系统的 UUID'
 	if home_needs_skeleton /mnt/install-home "$keep_home" && [ -d /mnt/install/home ]; then
-		/usr/bin/tar -C /mnt/install/home -cf - . --numeric-owner --acls --xattrs \
+		/usr/bin/tar -C /mnt/install/home -cf - . --numeric-owner --acls --selinux --xattrs \
 			--xattrs-include='*' | /usr/bin/tar -C /mnt/install-home -xf - \
-			--numeric-owner --same-owner --same-permissions --acls --xattrs --xattrs-include='*' \
+			--numeric-owner --same-owner --same-permissions --acls --selinux --xattrs --xattrs-include='*' \
 			--warning=no-timestamp
+	fi
+	# Clear the shadowed copy under the rootfs /home mountpoint so offline
+	# rescue mounts of linux_root alone cannot accidentally edit a stale copy.
+	if [ -d /mnt/install/home ]; then
+		for hs_stale in /mnt/install/home/* /mnt/install/home/.[!.]* /mnt/install/home/..?*; do
+			[ -e "$hs_stale" ] || [ -L "$hs_stale" ] || continue
+			/bin/busybox rm -rf "$hs_stale"
+		done
 	fi
 fi
 if [ "$store" = SWITCH-STORE ]; then

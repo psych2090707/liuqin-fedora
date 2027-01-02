@@ -271,12 +271,30 @@ def release_summary(release):
             'assets': [{'name': name, 'size': size} for name, size in assets]}
 
 
-def resolve_release(api, tag, token, stable_only=False):
+def _has_split_base(release):
+    assets = release.get('assets', [])
+    names = [a.get('name', '') for a in assets]
+    return ('BASE.SHA256' in names and
+            any(re.fullmatch(r'.+\.tar\.part-[0-9]+', n) for n in names))
+
+
+def _update_asset(release):
+    for asset in release.get('assets', []):
+        name = asset.get('name', '')
+        if re.fullmatch(r'liuqin-update-[A-Za-z0-9._-]+-base\.tar\.gz', name):
+            return asset
+    return None
+
+
+def resolve_release(api, tag, token, stable_only=False, require_split_base=False):
     """Resolve a release without assuming /releases/latest exists.
 
     A repository that has only prereleases returns 404 from
     /releases/latest.  The list endpoint includes prereleases, so choose the
     newest published entry there; --tag bypasses discovery entirely.
+    When ``require_split_base`` is True and ``tag`` is omitted, incremental
+    patch-only releases (without split base parts) are skipped when selecting
+    the full base release.
     """
     if tag:
         try:
@@ -297,6 +315,8 @@ def resolve_release(api, tag, token, stable_only=False):
                   if not item.get('draft') and item.get('tag_name')]
     if stable_only:
         candidates = [item for item in candidates if not item.get('prerelease')]
+    if require_split_base:
+        candidates = [item for item in candidates if _has_split_base(item)]
     if not candidates:
         fail('no published release found' +
              (' (stable only)' if stable_only else '') +
@@ -317,13 +337,38 @@ def command_fetch(args):
     api = args.api.rstrip('/') + '/repos/' + owner + '/' + repo + '/releases'
     stage('fetch-release', 'resolve ' + owner + '/' + repo + (('@' + args.tag) if args.tag else ''))
     try:
-        release = resolve_release(api, args.tag, token, getattr(args, 'stable', False))
+        latest = resolve_release(api, args.tag, token, getattr(args, 'stable', False))
     except urllib.error.HTTPError as error:
         fail('GitHub release lookup failed (' + str(error.code) + '); check --repo/--tag or '
              'set GITHUB_TOKEN for a private repository', EXIT_ENVIRONMENT)
     except urllib.error.URLError as error:
         fail('could not reach GitHub: ' + str(error.reason) + '; check the network or proxy',
              EXIT_ENVIRONMENT)
+
+    if getattr(args, 'update_only', False):
+        upd = _update_asset(latest)
+        if upd is None:
+            fail('release ' + str(latest.get('tag_name')) +
+                 ' has no incremental update archive (liuqin-update-*-base.tar.gz)', EXIT_USAGE)
+        out = Path(args.out).expanduser().resolve()
+        out.mkdir(parents=True, exist_ok=True)
+        archive = out / upd['name']
+        download(upd['browser_download_url'], archive,
+                 (upd.get('digest') or '').removeprefix('sha256:') or None,
+                 upd.get('size'))
+        extract_base(archive, out)
+        say('Verified incremental update base: ' + str(out / 'update-base'))
+        return EXIT_OK
+
+    patch_release = None
+    release = latest
+    if not _has_split_base(latest) and not args.tag:
+        if _update_asset(latest) is not None:
+            patch_release = latest
+            say('Latest release ' + str(latest.get('tag_name')) +
+                ' is an incremental patch release; resolving the latest full base image too...')
+            release = resolve_release(api, None, token, getattr(args, 'stable', False),
+                                      require_split_base=True)
     identity = release_summary(release)
     if identity['prerelease']:
         say('Resolved prerelease ' + identity['tag'] + '; this is expected while no stable '
@@ -418,6 +463,19 @@ def command_fetch(args):
         say('Downloaded size: ' + str(total) + ' bytes')
     identity['complete'] = True
     record_path.write_text(json.dumps(identity, indent=2) + '\n')
+    if patch_release is not None:
+        upd = _update_asset(patch_release)
+        if upd is not None:
+            upd_tag = str(patch_release.get('tag_name'))
+            stage('fetch-update', upd_tag + ' (' + upd['name'] + ')')
+            upd_dir = out / 'downloads' / (re.sub(r'[^A-Za-z0-9._-]+', '_', upd_tag) or 'update')
+            upd_archive = upd_dir / upd['name']
+            download(upd['browser_download_url'], upd_archive,
+                     (upd.get('digest') or '').removeprefix('sha256:') or None,
+                     upd.get('size'))
+            extract_base(upd_archive, out / 'update')
+            say('Verified incremental patch ' + upd_tag + ': ' + str(out / 'update/update-base'))
+            say('Pass --update-base ' + str(out / 'update/update-base') + ' to `prepare` to apply it offline.')
     return EXIT_OK
 
 
@@ -516,6 +574,8 @@ def command_prepare(args):
     arguments = [sys.executable, prepare_script(), 'prepare',
                  '--base', str(Path(args.base).expanduser()),
                  '--firmware', str(Path(args.firmware).expanduser())]
+    if getattr(args, 'update_base', None):
+        arguments += ['--update-base', str(Path(args.update_base).expanduser())]
     if args.check:
         arguments.append('--check')
     else:
@@ -621,6 +681,8 @@ def main(argv=None):
     fetch.add_argument('--stable', action='store_true',
                        help='ignore prereleases when discovering the newest release '
                             '(default: prereleases are allowed)')
+    fetch.add_argument('--update-only', action='store_true',
+                       help='download and extract only the incremental update archive (liuqin-update-*-base.tar.gz)')
     fetch.add_argument('--out', type=Path, required=True)
     fetch.add_argument('--api', default='https://api.github.com',
                        help=argparse.SUPPRESS)
@@ -639,6 +701,8 @@ def main(argv=None):
 
     prepare = commands.add_parser('prepare', help='build the private install bundle')
     prepare.add_argument('--base', type=Path, required=True)
+    prepare.add_argument('--update-base', type=Path,
+                         help='optional extracted incremental update base (e.g. update-base/) to overlay onto --base')
     prepare.add_argument('--firmware', type=Path, required=True)
     prepare.add_argument('--out', type=Path)
     prepare.add_argument('--password-file', type=Path)

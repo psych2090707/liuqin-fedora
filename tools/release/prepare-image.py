@@ -152,9 +152,10 @@ def password_hash(password):
         pass
     executable = shutil.which('openssl')
     if executable:
+        # Pass raw UTF-8 bytes so Windows text mode never injects \r into the password.
         result = subprocess.run([executable, 'passwd', '-6', '-stdin'],
-                                input=password + '\n', check=True,
-                                capture_output=True, text=True).stdout.strip()
+                                input=(password + '\n').encode('utf-8'), check=True,
+                                capture_output=True).stdout.decode('ascii', errors='strict').strip()
         if result.startswith('$6$'):
             return result
     return sha512_crypt(password)
@@ -635,16 +636,72 @@ def local_payload(root, recipe):
     return data
 
 
+def _load_overlay_members(path):
+    """Read validated incremental rootfs-overlay.tar.gz into {safe_name: (TarInfo, bytes)}."""
+    entries = {}
+    with tarfile.open(path, 'r:*') as tf:
+        for member in tf:
+            name = safe_name(member.name)
+            if not name:
+                continue
+            if name in FORBIDDEN_OVERLAY_EXACT or name.startswith(FORBIDDEN_OVERLAY_PREFIXES):
+                raise ValueError('incremental overlay must not modify protected path: ' + name)
+            data = tf.extractfile(member).read() if member.isreg() else b''
+            item = copy.copy(member)
+            item.name = './' + name
+            item.pax_headers = dict(member.pax_headers)
+            entries[name] = (item, data)
+    return entries
+
+
 def prepare(args):
     manifest = load_verified(args.base)
+    update_base = getattr(args, 'update_base', None)
+    update_manifest = None
+    overlay_members = {}
+    if update_base is not None:
+        update_base = Path(update_base).expanduser().resolve(strict=True)
+        update_manifest = load_verified_update(update_base)
+        upd_krel = update_manifest.get('kernel_release')
+        if upd_krel and upd_krel != manifest.get('kernel_release'):
+            raise ValueError(
+                f'update-base kernel_release ({upd_krel}) does not match base ({manifest.get("kernel_release")}); '
+                'overlaying a different kernel onto a full base requires a matching release')
+        if 'rootfs_overlay' in update_manifest.get('components', {}):
+            overlay_members = _load_overlay_members(
+                update_base / update_manifest['components']['rootfs_overlay'])
+
+    # Resolve ramdisk templates and firmware recipes: update-base overrides matching
+    # boot/installer/recovery-ram templates from the base image.
+    ramdisk_sources = {}
+    for filename, records in manifest['ramdisk_restore'].items():
+        ramdisk_sources[filename] = (args.base / filename.replace('.img', '.base.img'), records)
+    if update_manifest is not None:
+        upd_comps = update_manifest.get('components', {})
+        upd_ramdisks = update_manifest.get('ramdisk_restore', {})
+        for comp_key, filename in (
+            ('boot', 'boot.img'),
+            ('installer', 'installer.img'),
+            ('recovery_ram', 'recovery-ram.img'),
+        ):
+            if comp_key in upd_comps:
+                ramdisk_sources[filename] = (
+                    update_base / upd_comps[comp_key],
+                    upd_ramdisks.get(filename, []),
+                )
+
     recipes = list(manifest['rootfs_restore'])
-    for records in manifest['ramdisk_restore'].values():
+    for _, records in ramdisk_sources.values():
         recipes.extend(records)
     payloads = {}
     for recipe in recipes:
         key = (recipe['source'], recipe['decode'])
         payloads[key] = local_payload(args.firmware, recipe)
-    print('Base and all required local firmware verified. Nothing has been written to a device.')
+    if update_manifest is not None:
+        print(f'Base, incremental patch {update_manifest["update_id"]}, and all required local firmware verified. '
+              'Nothing has been written to a device.')
+    else:
+        print('Base and all required local firmware verified. Nothing has been written to a device.')
     if args.check:
         return
     password_file = getattr(args, 'password_file', None)
@@ -662,8 +719,8 @@ def prepare(args):
     password = None
     new_directory(args.out)
     args.out.chmod(0o700)
-    for filename, records in manifest['ramdisk_restore'].items():
-        data = (args.base / filename.replace('.img', '.base.img')).read_bytes()
+    for filename, (template_path, records) in ramdisk_sources.items():
+        data = template_path.read_bytes()
         entries = read_cpio(boot_parts(data)[2])
         for record in records:
             if record['name'] in entries:
@@ -671,10 +728,12 @@ def prepare(args):
             entries[record['name']] = (record['fields'], payloads[(record['source'], record['decode'])])
         (args.out / filename).write_bytes(replace_ramdisk(data, write_cpio(entries)))
     found_shadow = False
+    replaced_overlay = set()
 
     def personalize(member, data):
         nonlocal found_shadow
-        if safe_name(member.name) == 'etc/shadow':
+        name = safe_name(member.name)
+        if name == 'etc/shadow':
             lines = []
             for line in data.decode().splitlines():
                 fields = line.split(':')
@@ -683,11 +742,23 @@ def prepare(args):
                     found_shadow = True
                 lines.append(':'.join(fields))
             return member, ('\n'.join(lines) + '\n').encode()
-        if safe_name(member.name) == 'usr/share/liuqin/public-image.json':
+        if name == 'usr/share/liuqin/public-image.json':
             config = json.loads(data)
             config['requires_local_preparation'] = False
             config['user_password'] = 'set privately by the recipient'
+            if update_manifest is not None:
+                config['update_applied'] = update_manifest['update_id']
             return member, (json.dumps(config, indent=2) + '\n').encode()
+        if name in overlay_members:
+            ov_item, ov_data = overlay_members[name]
+            replaced_overlay.add(name)
+            if ov_item.isdir() and member.isdir():
+                return member, data
+            merged = copy.copy(ov_item)
+            merged.pax_headers = dict(ov_item.pax_headers)
+            if 'SCHILY.xattr.security.selinux' not in merged.pax_headers and 'SCHILY.xattr.security.selinux' in member.pax_headers:
+                merged.pax_headers['SCHILY.xattr.security.selinux'] = member.pax_headers['SCHILY.xattr.security.selinux']
+            return merged, ov_data
         return member, data
 
     additions = []
@@ -695,19 +766,62 @@ def prepare(args):
         member = tar_member(record['tar'])
         payload = payloads[(record['source'], record['decode'])] if member.isreg() else b''
         additions.append((member, payload))
-    rewrite_tar(args.base / 'rootfs.base.tar.gz', args.out / 'rootfs.tar.gz', personalize, additions)
+    # Append overlay entries that did not exist in the base rootfs yet (sorted so parents precede children).
+    extra_overlay_names = sorted(n for n in overlay_members if n not in replaced_overlay)
+    if extra_overlay_names:
+        # We only know which overlay names were NOT already in base after streaming base;
+        # wrap rewrite_tar by computing additions dynamically or pre-filtering inside transform.
+        pass
+    def _rewrite_with_overlay():
+        with tarfile.open(args.base / 'rootfs.base.tar.gz', 'r|gz') as incoming, (args.out / 'rootfs.tar.gz').open('xb') as raw:
+            with gzip.GzipFile(filename='', mode='wb', fileobj=raw, compresslevel=1, mtime=0) as gz:
+                with tarfile.open(fileobj=gz, mode='w|', format=tarfile.PAX_FORMAT) as outgoing:
+                    seen = set()
+                    for member in incoming:
+                        name = safe_name(member.name)
+                        if name in seen:
+                            raise ValueError('duplicate rootfs archive member: ' + name)
+                        seen.add(name)
+                        if member.size > 512 * 1024 * 1024:
+                            raise ValueError('unexpectedly large rootfs member')
+                        data = incoming.extractfile(member).read() if member.isreg() else b''
+                        new = personalize(member, data)
+                        if new is not None:
+                            item, payload = new
+                            item = copy.copy(item)
+                            item.pax_headers = dict(item.pax_headers)
+                            if item.isreg():
+                                item.size = len(payload)
+                            outgoing.addfile(item, io.BytesIO(payload) if item.isreg() else None)
+                    for member, payload in additions:
+                        name = safe_name(member.name)
+                        if name in seen:
+                            raise ValueError('addition conflicts with a rootfs member')
+                        seen.add(name)
+                        outgoing.addfile(member, io.BytesIO(payload) if member.isreg() else None)
+                    for name in sorted(overlay_members):
+                        if name in seen:
+                            continue
+                        ov_item, ov_data = overlay_members[name]
+                        seen.add(name)
+                        item = copy.copy(ov_item)
+                        item.pax_headers = dict(ov_item.pax_headers)
+                        if item.isreg():
+                            item.size = len(ov_data)
+                        outgoing.addfile(item, io.BytesIO(ov_data) if item.isreg() else None)
+    _rewrite_with_overlay()
     if not found_shadow:
         raise ValueError('desktop user was not found in the image shadow file')
     files = {n: file_digest(args.out / n) for n in ('boot.img', 'installer.img', 'rootfs.tar.gz')}
     supported_layouts = ['linux-only']
     dual_boot_meta = None
-    if 'recovery-ram.img' in manifest['ramdisk_restore']:
+    if 'recovery-ram.img' in ramdisk_sources:
         files['recovery-ram.img'] = file_digest(args.out / 'recovery-ram.img')
     stock_rom = getattr(args, 'stock_rom', None)
     recovery_dtbo = getattr(args, 'recovery_dtbo', None)
     android_boot = getattr(args, 'android_boot', None)
     if stock_rom is not None or recovery_dtbo is not None or android_boot is not None:
-        if 'recovery-ram.img' not in manifest['ramdisk_restore']:
+        if 'recovery-ram.img' not in ramdisk_sources:
             raise ValueError('this public base image does not include recovery-ram.base.img for dual-boot')
         dtbo_raw, android_boot_raw = load_stock_dual_inputs(stock_rom, recovery_dtbo, android_boot)
         (args.out / 'android-boot.img').write_bytes(android_boot_raw)
@@ -741,6 +855,8 @@ def prepare(args):
               'fedora': {'release': '45', 'contract': '/etc/liuqin-fedora-root.contract'},
               'redistribution': 'private-local-only: user-supplied vendor firmware and personal password hash',
               'requires_local_preparation': False}
+    if update_manifest is not None:
+        bundle['update_applied'] = update_manifest['update_id']
     if dual_boot_meta is not None:
         bundle['dual_boot'] = dual_boot_meta
     (args.out / 'bundle.json').write_text(json.dumps(bundle, indent=2) + '\n')
@@ -1094,6 +1210,9 @@ def main():
     export.add_argument('--out', type=Path, required=True)
     local = commands.add_parser('prepare', help='verify inputs and assemble a PRIVATE local bundle')
     local.add_argument('--base', type=Path, required=True)
+    local.add_argument('--update-base', type=Path, metavar='DIR',
+                       help='optional extracted liuqin-public-update/1 directory to overlay onto --base '
+                            '(replaces boot/installer/recovery-ram templates and merges rootfs-overlay)')
     local.add_argument('--firmware', type=Path, required=True,
                        help='locally supplied pinned usr/lib/firmware directory')
     local.add_argument('--out', type=Path)

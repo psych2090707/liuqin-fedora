@@ -423,6 +423,59 @@ def test_incremental_update_roundtrip_and_apply() -> None:
         assert sha256_file(dev_store / 'systems/fedora/boot.img') == sha256_file(boot_img)
         print('PASS: tools/liuqin-apply-update apply, HyperOS boot_a guard, and rollback')
 
+        # 7. Test `prepare --update-base` offline patching of a full public base
+        full_base = work / 'full-base'
+        full_base.mkdir()
+        old_boot_base = make_android_boot(2, b'OLD_KERNEL', make_cpio_gz({'init': b'old-init'}), b'OLD_DTB')
+        old_inst_base = make_android_boot(2, b'OLD_KERNEL', make_cpio_gz({'init': b'old-inst'}), b'OLD_DTB')
+        (full_base / 'boot.base.img').write_bytes(old_boot_base)
+        (full_base / 'installer.base.img').write_bytes(old_inst_base)
+        # Build minimal rootfs.base.tar.gz with etc/shadow, public-image.json, and SELinux xattr
+        rootfs_base_tar = full_base / 'rootfs.base.tar.gz'
+        with gzip.GzipFile(rootfs_base_tar, 'wb', mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode='w', format=tarfile.PAX_FORMAT) as tf:
+                for rel, body, xsel in (
+                    ('./etc/shadow', b'root:!locked:20000::::::\nuser:!locked:20000::::::\n', 'system_u:object_r:shadow_t:s0\x00'),
+                    ('./usr/share/liuqin/public-image.json', b'{"requires_local_preparation": true}\n', 'system_u:object_r:usr_t:s0\x00'),
+                    ('./etc/polkit-1/rules.d/49-liuqin-lid-suspend.rules', b'// old\n', 'system_u:object_r:etc_t:s0\x00'),
+                ):
+                    ti = tarfile.TarInfo(rel)
+                    ti.size = len(body)
+                    ti.mode = 0o644
+                    ti.pax_headers = {'SCHILY.xattr.security.selinux': xsel}
+                    tf.addfile(ti, io.BytesIO(body))
+        base_files = {n: sha256_file(full_base / n) for n in ('boot.base.img', 'installer.base.img', 'rootfs.base.tar.gz')}
+        (full_base / 'image.json').write_text(json.dumps({
+            'format': 'liuqin-public-base/1', 'device': 'liuqin', 'release': '45',
+            'desktop': 'gnome', 'desktop_user': 'user', 'kernel_release': krel,
+            'rootfs_restore': [], 'ramdisk_restore': {'boot.img': [], 'installer.img': []},
+            'files': base_files,
+        }, indent=2) + '\n', encoding='utf-8')
+        pw_file = work / 'pw.txt'
+        pw_file.write_text('TestPass1234\n', encoding='utf-8')
+        pw_file.chmod(0o600)
+        patched_out = work / 'prepared-patched'
+        subprocess.run([
+            sys.executable, str(INSTALL_ENTRY), 'prepare',
+            '--base', str(full_base),
+            '--update-base', str(pub_base),
+            '--firmware', str(fw_dir),
+            '--password-file', str(pw_file),
+            '--out', str(patched_out),
+        ], check=True)
+        patched_bundle = json.loads((patched_out / 'bundle.json').read_text())
+        assert patched_bundle['update_applied'] == 'v0.2.0-beta.2-test'
+        # boot.img and installer.img must match the updated versions from upd_base, NOT old_boot_base
+        assert sha256_file(patched_out / 'boot.img') == sha256_file(boot_img)
+        assert sha256_file(patched_out / 'installer.img') == sha256_file(inst_img)
+        # Overlay content must be merged into rootfs.tar.gz while preserving SELinux xattr on replaced file
+        with tarfile.open(patched_out / 'rootfs.tar.gz', 'r:gz') as tf:
+            by_name = {m.name.lstrip('./'): (m, tf.extractfile(m).read() if m.isreg() else b'') for m in tf}
+        assert b'suspend-multiple-sessions' in by_name['etc/polkit-1/rules.d/49-liuqin-lid-suspend.rules'][1]
+        assert by_name['etc/polkit-1/rules.d/49-liuqin-lid-suspend.rules'][0].pax_headers.get('SCHILY.xattr.security.selinux') == 'system_u:object_r:etc_t:s0\x00'
+        assert b'$6$' in by_name['etc/shadow'][1]
+        print('PASS: prepare --update-base merges updated boot/installer and rootfs overlay offline')
+
 
 if __name__ == '__main__':
     test_kernel_patch_and_config_guards()

@@ -4,7 +4,9 @@
 
 当前版本基于 Fedora 45、GNOME 51.2 和 Linux 7.3.7（`7.3.7-liuqin-upstream3`），**同时提供 Linux 单系统、HyperOS + Fedora 脱电脑双系统（路线 3 固定原生触控 Recovery）的完整安装镜像，以及面向已刷机用户的无损增量更新包（`liuqin-public-update/1`）**。
 
-**[下载 v0.3.0 并查看更新说明](https://github.com/psych2090707/liuqin-fedora/releases/tag/v0.3.0)** · 2026-12-29
+**[下载 v0.3.1 维护增量包并查看修复说明](https://github.com/psych2090707/liuqin-fedora/releases/tag/v0.3.1)** · 2027-01-02（完整基础包复用 [v0.3.0](https://github.com/psych2090707/liuqin-fedora/releases/tag/v0.3.0)）
+
+- **`v0.3.1` 社区问题修复（增量维护小版本，仅 ~76 MiB）**：修复双系统安装器 RAM 镜像缺少 `/dev/disk/by-partlabel/recovery_a` 软链与非 256 GB 机型默认余量布局被 `confirm_plan` 拦截；`usb0` 默认划入 `firewalld` `trusted` 区域修复 USB DHCP；补齐 `/etc/environment.d/50-liuqin-gnome-render.conf`（`GDK_DISABLE=dmabuf`）使补丁版 `libadwaita` 真正生效；放宽前后摄校准服务超时至 30 s 并加入 I2C 读取重试；更新 `/usr/lib/clock-epoch` 避免无网冷启动时 `rpm-sequoia` 拒认新签名 RPM；安装器 `tar` 补 `--selinux`、修复 Windows `openssl passwd -6 -stdin` 字节输入；`prepare` 新增 `--update-base` 支持已有 `v0.3.0` 基础包离线叠加补丁免重下 2.6 GiB。
 
 - **天马屏 & 华星屏触控固件自动选择**：桌面内核 `7.3.7-liuqin-upstream3` 与触控 Recovery 内核同步按启动参数自动切换 `mdss_dsi_m81_36_02_0a`（天马 `fw_tm.bin`）与 `mdss_dsi_m81_42_02_0b`（华星 `fw_csot.bin`），修复天马屏半屏触控与手写笔镜像反转。
 - **首次同时提供无损增量更新包（`liuqin-public-update/1`）**：已刷 `v0.2.0-beta.1` 的单/双系统用户可选择电脑端 `liuqin-install.py update` 或平板机内 `sudo liuqin-apply-update` 无损升级，不动分区表、不清 `userdata`、不碰 `/home` 与密码，自动保留旧模块与回退槽。
@@ -36,7 +38,7 @@ https://github.com/psych2090707/liuqin-fedora
 ### 手动安装
 
 1. **确认设备**：仅适用于小米平板 6 Pro（`liuqin`），需要事先解锁 Bootloader。
-2. **获取文件**：从 [v0.3.0 发布页](https://github.com/psych2090707/liuqin-fedora/releases/tag/v0.3.0) 下载完整安装分卷（两个 `*-base.tar.part-*` 和 `BASE.SHA256`）或无损增量包（`liuqin-update-v0.3.0-base.tar.gz`，仅适用于已刷 `v0.2.0-beta.1` 的设备）。GitHub 自动生成的 *Source code* 压缩包不是系统镜像。
+2. **获取文件**：从 [v0.3.1 发布页](https://github.com/psych2090707/liuqin-fedora/releases/tag/v0.3.1) 下载工具源码与无损增量补丁包（`liuqin-update-v0.3.1-base.tar.gz`，约 76 MiB）；首次从原厂安装的用户按 `INSTALL.md` 使用 `v0.3.1` 的 `liuqin-install.py fetch` 会自动拉取 `v0.3.0` 完整基础包与 `v0.3.1` 补丁包（已有 `v0.3.0` 基础包的用户无需重下 2.6 GiB）。GitHub 自动生成的 *Source code* 压缩包不是系统镜像。
 3. **运行安装工具**：在 Windows 11 或 Linux 电脑上解压安装包，进入其目录，先检查安装环境：
    - Windows：`powershell -ExecutionPolicy Bypass -File install-liuqin.ps1 doctor`
    - Linux：`python3 liuqin-install.py doctor`

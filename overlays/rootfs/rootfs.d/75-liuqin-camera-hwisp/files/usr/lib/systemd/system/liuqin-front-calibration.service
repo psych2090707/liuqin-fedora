@@ -6,9 +6,9 @@ ConditionPathExists=/usr/share/libcamera/liuqin/imx596-reference.json
 
 [Service]
 Type=oneshot
-ExecStart=/usr/libexec/liuqin-front-calibrate --wait-device 5
+ExecStart=/usr/libexec/liuqin-front-calibrate --wait-device 15
 ExecStopPost=/usr/bin/rm -f /run/libcamera/liuqin-imx596.json
-TimeoutStartSec=8
+TimeoutStartSec=30
 RemainAfterExit=yes
 RuntimeDirectory=libcamera
 RuntimeDirectoryPreserve=yes

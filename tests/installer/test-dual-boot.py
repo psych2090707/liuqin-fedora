@@ -228,11 +228,64 @@ def test_fixed_recovery_builder_and_dry_run():
             '--dry-run',
         ], check=True, capture_output=True, text=True)
         assert 'DRY-RUN COMPLETE' in res2.stdout and 'DUAL-BOOT-STORE' not in res2.stdout
-    print('PASS: install.py --layout dual-boot and --layout linux-only dry-run on same bundle')
+
+        # 128 GB tablet (userdata 105.8 GiB != 256 GB reference) with default dual-boot
+        # (no --root-size -> linux_root absorbs remainder) MUST pass confirm_plan.
+        fake_fb_128 = td / 'fake-fastboot-128'
+        fake_fb_128.write_text(
+            fake_fb.read_text().replace('0x3800000000', '0x1a75c00000')
+        )
+        fake_fb_128.chmod(0o755)
+        res3 = subprocess.run([
+            sys.executable, str(PROJECT / 'installer/install.py'),
+            '--bundle', str(bundle),
+            '--layout', 'dual-boot',
+            '--android-size', '50%',
+            '--serial', 'TESTSERIAL',
+            '--backup', str(td / 'backup3'),
+            '--erase-userdata',
+            '--allow-unverified',
+            '--fastboot', str(fake_fb_128),
+            '--dry-run',
+        ], check=True, capture_output=True, text=True)
+        assert 'DRY-RUN COMPLETE' in res3.stdout, res3.stdout
+    print('PASS: install.py --layout dual-boot (128GB/256GB) and --layout linux-only dry-run')
+
+
+def test_backup_partition_fallback_and_initramfs_partlabels():
+    inst = load_module('inst', PROJECT / 'installer/install.py')
+    init_text = (PROJECT / 'initramfs/init').read_text(encoding='utf-8')
+    assert "storage_installer_optional='recovery_a recovery_b userdata linux_boot linux_root linux_home'" in init_text
+    assert '/mnt/root' in init_text
+
+    import base64 as _b64
+    sample = b'FAKE_RECOVERY_A_BYTES_1234567890'
+    sample_sha = sha256_bytes(sample)
+    calls = []
+
+    def fake_remote(cmd, timeout=60):
+        calls.append(cmd)
+        if '/dev/disk/by-partlabel/recovery_a' in cmd:
+            raise RuntimeError('remote command failed (1)')
+        if 'PARTNAME=recovery_a' in cmd:
+            return b'/dev/sde28\n'
+        if 'base64 /dev/sde28' in cmd:
+            return _b64.b64encode(sample) + b'\n'
+        if 'sha256sum /dev/sde28' in cmd:
+            return (sample_sha + '  /dev/sde28\n').encode()
+        raise AssertionError('unexpected remote command: ' + cmd)
+
+    with tempfile.TemporaryDirectory(prefix='liuqin-bkp-fallback-') as td:
+        bkp = Path(td)
+        digest = inst.backup_partition(fake_remote, bkp, 'recovery_a')
+        assert digest == sample_sha
+        assert (bkp / 'recovery_a.img').read_bytes() == sample
+    print('PASS: initramfs recovery_a partlabel list and backup_partition sysfs fallback')
 
 
 if __name__ == '__main__':
     test_layout_engine()
     test_dual_boot_store_script()
     test_fixed_recovery_builder_and_dry_run()
+    test_backup_partition_fallback_and_initramfs_partlabels()
     print('ALL DUAL-BOOT INSTALLER TESTS PASSED')

@@ -326,11 +326,9 @@ def main(argv=None):
                            'update_id': update_id, 'partitions': {}}
         to_backup = ['boot_a', 'boot_b'] + (['recovery_a'] if args.update_recovery else [])
         for part in to_backup:
-            print(f'Backing up {part}...', flush=True)
-            data = remote(f'cat /dev/disk/by-partlabel/{part}', timeout=300)
+            digest = core.backup_partition(remote, backup, part)
             out_img = backup / f'{part}.img'
-            out_img.write_bytes(data)
-            backup_manifest['partitions'][part] = {'bytes': len(data), 'sha256': sha256_file(out_img)}
+            backup_manifest['partitions'][part] = {'bytes': out_img.stat().st_size, 'sha256': digest}
         (backup / 'backup-manifest.json').write_text(
             json.dumps(backup_manifest, indent=2) + '\n', encoding='utf-8')
 

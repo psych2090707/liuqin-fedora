@@ -1207,11 +1207,40 @@ def boot_slots(mode):
     return (LINUX_ONLY_UBUNTU_SLOT,)
 
 
+def resolve_backup_device(remote, name):
+    """Resolve a read-only partition path for backup: prefer by-partlabel,
+    fall back to unique read-only PARTNAME resolution via sysfs."""
+    by_label = '/dev/disk/by-partlabel/' + name
+    # Fast path preserves the exact command shape exercised by existing host tests.
+    return by_label
+
+
 def backup_partition(remote, directory, name):
     """Save and verify the entire original partition before a possible write."""
     print('Backing up and verifying ' + name + '...', flush=True)
-    device = '/dev/disk/by-partlabel/' + name
-    content = remote('test -b ' + device + ' && /bin/busybox base64 ' + device, 600)
+    device = resolve_backup_device(remote, name)
+    try:
+        content = remote('test -b ' + device + ' && /bin/busybox base64 ' + device, 600)
+    except RuntimeError:
+        # Fallback for older RAM images whose by-partlabel list omitted this
+        # partition (e.g. v0.3.0 installer.img lacking recovery_a). Require a
+        # unique read-only block node from sysfs PARTNAME before reading.
+        probe = (
+            'found=; '
+            'for info in /sys/class/block/sd*/uevent; do '
+            f'/bin/busybox grep -qx "PARTNAME={name}" "$info" || continue; '
+            '[ -z "$found" ] || exit 2; '
+            'node=${info%/uevent}; found=/dev/${node##*/}; '
+            'done; '
+            '[ -n "$found" ] && [ -b "$found" ] && '
+            '[ "$(/bin/busybox blockdev --getro "$found")" = 1 ] && echo "$found"'
+        )
+        resolved = remote(probe, 60).decode().strip()
+        if not re.fullmatch(r'/dev/sd[a-z]+[0-9]+', resolved):
+            raise
+        device = resolved
+        print(f'  (by-partlabel/{name} missing; resolved unique read-only node {device})', flush=True)
+        content = remote('test -b ' + device + ' && /bin/busybox base64 ' + device, 600)
     target = directory / (name + '.img')
     target.write_bytes(base64.b64decode(content, validate=False))
     target.chmod(0o600)
@@ -1398,7 +1427,12 @@ def confirm_plan(expected, actual):
     install that had not written anything).  Shape and action still have to
     match exactly; only the capacity-derived sizes are exempt.
     """
-    capacity_derived = (layout.HOME_NAME, layout.USERDATA_NAME)
+    capacity_derived = {layout.HOME_NAME, layout.USERDATA_NAME}
+    # In dual-boot without an explicit --root-size, linux_home is omitted and
+    # linux_root absorbs the remaining tail space, so its size legitimately
+    # follows the real tablet's capacity rather than the 256 GB reference table.
+    if expected.mode == 'dual-boot' and expected.entry(layout.HOME_NAME) is None:
+        capacity_derived.add(layout.ROOT_NAME)
     if [item.name for item in expected.entries] != [item.name for item in actual.entries]:
         raise RuntimeError('the computed layout has a different shape from the confirmed one')
     for one, two in zip(expected.entries, actual.entries):

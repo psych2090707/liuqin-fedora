@@ -1,10 +1,10 @@
 # 安装 liuqin Fedora Remix（单系统 / 双系统）
 
-适用于**已解锁 Bootloader 的小米平板 6 Pro（`liuqin`）**。本版（`v0.3.0`）通过同一入口 `liuqin-install.py` 同时提供：
+适用于**已解锁 Bootloader 的小米平板 6 Pro（`liuqin`）**。当前为 **`v0.3.1` 维护增量小版本**（基于 `v0.3.0` 基础包，仅约 76 MiB，无需重新下载 2.6 GB 完整基础镜像），通过同一入口 `liuqin-install.py` 同时提供：
 
-- **方案 A · Linux 单系统（`--layout linux-only`）**：清空 Android `userdata`，全盘安装 Fedora 45。
-- **方案 B · 路线 3 脱电脑双系统（`--layout dual-boot`）**：保留 HyperOS（免 Root）+ 并存 Fedora 45，在 `recovery_a` 刷入固定原生触控 Recovery（LVGL 中文界面 + 华星/天马自动切换触控 + 实体键兜底），`recovery_b` 留原厂 Recovery、`boot_b` 留 Fedora 应急副本；可在平板上直接脱离电脑与键盘套往返切换系统。
-- **方案 C · 已刷 `v0.2.0-beta.1` 用户的无损增量更新（`liuqin-public-update/1`）**：不改分区表、不清 `userdata`、不动 `/home` 与密码，支持电脑端 Fastboot+RAM 与平板机内 `liuqin-apply-update` 两条路径升级至 `v0.3.0`。
+- **方案 A · Linux 单系统（`--layout linux-only`）**：清空 Android `userdata`，全盘安装 Fedora 45（`v0.3.0` 基础包 + `--update-base` 离线叠加 `v0.3.1` 补丁）。
+- **方案 B · 路线 3 脱电脑双系统（`--layout dual-boot`）**：保留 HyperOS（免 Root）+ 并存 Fedora 45，在 `recovery_a` 刷入固定原生触控 Recovery（LVGL 中文界面 + 华星/天马自动切换触控 + 实体键兜底），`recovery_b` 留原厂 Recovery、`boot_b` 留 Fedora 应急副本；可在平板上直接脱离电脑与键盘套往返切换系统。`v0.3.1` 已修复 RAM 安装器缺少 `recovery_a` 软链与非 256 GB 机型默认余量布局被拒的问题。
+- **方案 C · 已刷 `v0.2.0-beta.1` / `v0.3.0` 用户的无损增量更新（`liuqin-public-update/1`）**：不改分区表、不清 `userdata`、不动 `/home` 与密码，支持电脑端 Fastboot+RAM 与平板机内 `liuqin-apply-update` 两条路径直接升级至 `v0.3.1`。
 
 > **验收边界说明**：多位社区用户已使用公共安装器在原厂小米平板 6 Pro 上实刷过 `v0.2.0-beta.1`；维护者本机（512 GB 华星屏 + `OS3.0.7.0.VMYCNXM`）已实机验收 `v0.3.0` 全部组件（`7.3.7-liuqin-upstream3`、`firewalld strict`、RTC 离线走时恢复、背光恢复、音频 EQ、`mutter`/`gnome-shell 51.2`、`libwacom 2.20.1` 与新版触控 Recovery）；天马屏实机触控与 `v0.3.0` 增量更新包在旧机上的首轮端到端实刷仍待社区反馈确认。
 
@@ -25,7 +25,8 @@ Windows 不需要 WSL 或 Linux 虚拟机。安装入口会在需要时把 Pytho
 # 1. 环境检查（Windows 把 python3 liuqin-install.py 换成 powershell -ExecutionPolicy Bypass -File install-liuqin.ps1）
 python3 liuqin-install.py doctor
 
-# 2. 下载公开基础镜像并合并校验
+# 2. 下载公开基础镜像并合并校验（使用 v0.3.1 的 liuqin-install.py 时会自动拉取 v0.3.0 完整基础包 + v0.3.1 补丁包；
+#    若本地已有 v0.3.0 的 install/image，只需运行 fetch --update-only --out install/update 下载 ~76 MiB 补丁包）
 python3 liuqin-install.py fetch --repo https://github.com/psych2090707/liuqin-fedora --out install
 
 # 3. 本地补齐锁定固件与原厂五份扬声器调音文件（见 STOCK-AUDIO.md）
@@ -38,8 +39,9 @@ python3 liuqin-install.py firmware --base install/image --out firmware \
 ## 方案 A：Linux 单系统安装（`--layout linux-only`）
 
 ```sh
-# 4A. 生成本地安装包（会提示为平板账户 user 设置密码）
-python3 liuqin-install.py prepare --base install/image --firmware firmware --out prepared
+# 4A. 生成本地安装包（离线叠加 v0.3.1 补丁，会提示为平板账户 user 设置密码）
+python3 liuqin-install.py prepare --base install/image --update-base install/update/update-base \
+  --firmware firmware --out prepared
 
 # 5A. 设备只读演练（不写入设备）
 python3 liuqin-install.py install --bundle prepared --layout linux-only \
@@ -57,9 +59,9 @@ python3 liuqin-install.py install --bundle prepared --layout linux-only \
 双系统在 `prepare` 阶段需要传入**你自己的小米官方 Fastboot ROM**（推荐 `OS3.0.7.0.VMYCNXM` `.tgz` 或已解压目录，也可显式传 `--recovery-dtbo dtbo.img --android-boot boot.img`）。工具会在本地校验 `dtbo.img` 与 Android `boot.img`，生成独立 RSA2048 AVB 密钥并封装 100 MiB 的 `recovery-fixed.img`（不上传、不共享）：
 
 ```sh
-# 4B. 生成支持单/双系统的本地安装包（--stock-rom 传入本地 HyperOS Fastboot .tgz 或解压目录）
-python3 liuqin-install.py prepare --base install/image --firmware firmware \
-  --stock-rom /path/to/liuqin_images_OS3.0.7.0.VMYCNXM_*.tgz --out prepared
+# 4B. 生成支持单/双系统的本地安装包（离线叠加 v0.3.1 补丁，--stock-rom 传入本地 HyperOS Fastboot .tgz 或解压目录）
+python3 liuqin-install.py prepare --base install/image --update-base install/update/update-base \
+  --firmware firmware --stock-rom /path/to/liuqin_images_OS3.0.7.0.VMYCNXM_*.tgz --out prepared
 
 # 5B. 设备只读演练（默认 50% 给 HyperOS userdata、2 GiB 给 linux_boot、其余给 linux_root；
 #     可按需调整如 --android-size 128G 或 --android-size 40%）
@@ -89,11 +91,11 @@ python3 liuqin-install.py install --bundle prepared --layout dual-boot --android
 
 ## 方案 C：已刷机用户的无损增量更新（单系统 / 双系统通用）
 
-本版同步提供轻量增量更新包 `liuqin-update-v0.3.0-base.tar.gz`（解压得到 `update-base/`），**不会修改分区表、不会清空 HyperOS `userdata`、不会触碰 Fedora `/home` 或账户密码**，并自动保留旧内核模块与回退槽。已刷机用户复用首次安装时的本地 `firmware/` 目录即可（无需重新设密码）：
+本版提供轻量增量更新包 `liuqin-update-v0.3.1-base.tar.gz`（解压得到 `update-base/`），**不会修改分区表、不会清空 HyperOS `userdata`、不会触碰 Fedora `/home` 或账户密码**，并自动保留旧内核模块与回退槽。已刷机用户（`v0.2.0-beta.1` 或 `v0.3.0`）复用首次安装时的本地 `firmware/` 目录即可（无需重新设密码）：
 
 ```sh
-# 0. 解压增量更新包（校验见 Release SHA256SUMS）
-tar -xzf liuqin-update-v0.3.0-base.tar.gz
+# 0. 解压增量更新包（或直接运行 liuqin-install.py fetch --repo https://github.com/psych2090707/liuqin-fedora --update-only --out update）
+tar -xzf liuqin-update-v0.3.1-base.tar.gz
 
 # 1. 本地还原增量更新包（双系统若同时更新触控 Recovery，额外传 --stock-rom 或 --recovery-dtbo）
 python3 liuqin-install.py prepare-update --base update-base --firmware firmware --out prepared-update

@@ -1780,22 +1780,21 @@ if [ -z "$udc_name" ]; then
 fi
 
 # boot_a/boot_b/persist are the partitions the installer host side needs before
-# it will do anything, so a missing one is still fatal.  The data partitions are
-# not: a Linux-only install (--android-size 0) deletes userdata, and
-# linux_root/linux_home exist only after a layout has been written.  Refusing on
-# those would leave exactly the install that needs --restore-partition-table
-# without the telnet channel to run it from.  An optional partition that does
-# exist is held to the same standard as a required one -- resolvable to a single
-# block node and still read-only -- because a writable node here means the
-# fail-closed baseline did not take.
+# it will do anything, so a missing one is still fatal.  The data, dual-boot
+# and recovery partitions are optional here: a Linux-only install deletes
+# userdata, linux_boot/linux_root/linux_home exist only after a layout has been
+# written, and synthetic test images may omit recovery_a/recovery_b.  An
+# optional partition that does exist is held to the same standard as a required
+# one -- resolvable to a single block node and still read-only -- because a
+# writable node here means the fail-closed baseline did not take.
 storage_installer_required='boot_a boot_b persist'
-storage_installer_optional='userdata linux_root linux_home'
+storage_installer_optional='recovery_a recovery_b userdata linux_boot linux_root linux_home'
 
 start_stage1_telnet() {
 	[ -f /run/liuqin-telnetd.started ] && return 0
 	if [ "$ufs_safe" = true ]; then
 		if [ -f "$storage_installer_marker" ]; then
-			mkdir -p "$storage_dev_root/disk/by-partlabel" || return 1
+			mkdir -p "$storage_dev_root/disk/by-partlabel" /mnt/root || return 1
 			storage_installer_linked=
 			for label in $storage_installer_required $storage_installer_optional; do
 				target=
